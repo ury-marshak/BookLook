@@ -1,0 +1,86 @@
+name: BookLook
+options:
+  deploymentTarget:
+    macOS: '14.0'
+settings:
+  base:
+    ARCHS: arm64
+    SWIFT_VERSION: '5.0'
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: '-'
+    ENABLE_APP_SANDBOX: YES
+    CODE_SIGN_ENTITLEMENTS: Config/AppSandbox.entitlements
+    GENERATE_INFOPLIST_FILE: YES
+    MARKETING_VERSION: '0.1.0'
+    ENABLE_DEBUG_DYLIB: NO
+    CURRENT_PROJECT_VERSION: '1'
+
+targetTemplates:
+  QuickLookExtension:
+    type: app-extension
+    platform: macOS
+    settings:
+      base:
+        APPLICATION_EXTENSION_API_ONLY: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - '$(inherited)'
+          - '@executable_path/../../../../Frameworks'
+    dependencies:
+      - target: BookLookKit
+        embed: false
+
+targets:
+  BookLook:
+    type: application
+    platform: macOS
+    sources: [Sources/BookLook]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.booklook
+        LD_RUNPATH_SEARCH_PATHS:
+          - '$(inherited)'
+          - '@executable_path/../Frameworks'
+    dependencies:
+      - target: BookLookKit
+        embed: true
+        codeSign: true
+      - target: BookLookPreview
+        embed: true
+      - target: BookLookThumbnail
+        embed: true
+
+  BookLookKit:
+    type: framework
+    platform: macOS
+    sources: [Sources/BookLookKit]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.booklook.kit
+        APPLICATION_EXTENSION_API_ONLY: YES
+        # XcodeGen's framework preset overrides the project signing identity.
+        CODE_SIGN_IDENTITY: '-'
+        CODE_SIGNING_REQUIRED: YES
+
+  BookLookPreview:
+    templates: [QuickLookExtension]
+    sources: [Sources/BookLookPreview]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.booklook.preview
+        INFOPLIST_FILE: Config/Preview-Info.plist
+
+  BookLookThumbnail:
+    templates: [QuickLookExtension]
+    sources: [Sources/BookLookThumbnail]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.booklook.thumbnail
+        INFOPLIST_FILE: Config/Thumbnail-Info.plist
+
+schemes:
+  BookLook:
+    build:
+      targets:
+        BookLook: all
+    run:
+      config: Debug
