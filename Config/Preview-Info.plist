@@ -17,6 +17,7 @@
             <key>QLSupportedContentTypes</key>
             <array>
                 <string>org.idpf.epub-container</string>
+                <string>com.apple.ibooks.epub</string>
             </array>
         </dict>
     </dict>

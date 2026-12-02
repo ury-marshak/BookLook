@@ -15,6 +15,11 @@ settings:
     ENABLE_DEBUG_DYLIB: NO
     CURRENT_PROJECT_VERSION: '1'
 
+packages:
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    exactVersion: 0.9.21
+
 targetTemplates:
   QuickLookExtension:
     type: app-extension
@@ -37,6 +42,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: local.booklook
+        CODE_SIGN_ENTITLEMENTS: Config/WebPreview.entitlements
         LD_RUNPATH_SEARCH_PATHS:
           - '$(inherited)'
           - '@executable_path/../Frameworks'
@@ -46,13 +52,13 @@ targets:
         codeSign: true
       - target: BookLookPreview
         embed: true
-      - target: BookLookThumbnail
-        embed: true
 
   BookLookKit:
     type: framework
     platform: macOS
     sources: [Sources/BookLookKit]
+    dependencies:
+      - package: ZIPFoundation
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: local.booklook.kit
@@ -67,20 +73,28 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: local.booklook.preview
+        CODE_SIGN_ENTITLEMENTS: Config/WebPreview.entitlements
         INFOPLIST_FILE: Config/Preview-Info.plist
 
-  BookLookThumbnail:
-    templates: [QuickLookExtension]
-    sources: [Sources/BookLookThumbnail]
+  BookLookKitTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - Tests/BookLookKitTests
+      - Sources/BookLookPreview/PreviewViewController.swift
+    dependencies:
+      - target: BookLookKit
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: local.booklook.thumbnail
-        INFOPLIST_FILE: Config/Thumbnail-Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: local.booklook.kit.tests
 
 schemes:
   BookLook:
     build:
       targets:
         BookLook: all
+    test:
+      targets:
+        - BookLookKitTests
     run:
       config: Debug

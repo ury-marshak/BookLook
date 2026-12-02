@@ -1,6 +1,6 @@
 # BookLook
 
-BookLook is a local macOS Quick Look app. Phase 0 supplies placeholder previews and thumbnails for EPUB files; it does not render the book contents.
+BookLook provides a Space-bar Quick Look preview for EPUBs on macOS. It does not supply Finder file thumbnails; the Page Thumbnails sidebar inside the preview is independent.
 
 ## Build
 
@@ -10,6 +10,10 @@ On an Apple Silicon Mac with Xcode and XcodeGen:
 xcodegen generate
 xcodebuild -scheme BookLook -configuration Debug -derivedDataPath ./build build
 ```
+
+Run the package and shared-reader XCTest suite with `xcodebuild -scheme BookLook -configuration Debug -derivedDataPath ./build test`. For the installed build, use `xcodebuild -scheme BookLook -configuration Debug -derivedDataPath ./build CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO clean build` to exclude Xcode’s extra debugging entitlement.
+
+Install or replace the entire app in `~/Applications`, then open it once. Verify the preview with `pluginkit -m -v -i local.booklook.preview`. `pluginkit -m -v -i local.booklook.thumbnail` should return no matches; an older BookLook build supplied that extension.
 
 ## Run the preview harness
 
@@ -23,12 +27,44 @@ cp /path/to/sample.epub "$work/"
 input="$work/sample.epub"
 
 "$exe" --open "$input"
-"$exe" --snapshot "$input" --page 1 --out "$work/preview.png"
+pages=$("$exe" --page-count "$input") || exit 1
+middle=$(( (pages + 1) / 2 ))
+far=$(( pages - pages / 10 ))
+"$exe" --snapshot "$input" --page 1 --out "$work/first.png"
+"$exe" --snapshot "$input" --page "$middle" --out "$work/middle.png"
+"$exe" --snapshot "$input" --page "$pages" --out "$work/last.png"
+"$exe" --snapshot "$input" --page "$far" --out "$work/far.png"
 "$exe" --thumbnail "$input" --size 128 --out "$work/thumbnail.png"
 ```
 
-Close the interactive window to return to the shell. Phase 0 has only page 1, and the thumbnail harness accepts sizes from 1 to 2048 pixels. The PNG commands report failures on standard error and return a nonzero status. The temporary directory contains local test copies and outputs; remove it when finished.
+Close the interactive window to return to the shell. `--open`, `--page-count`, and `--snapshot` also accept an unpacked EPUB directory staged in the same container. `--page-count` prints the reader's estimated count at the default snapshot layout and zoom. Snapshot pages are one-based estimates, not fixed print pages; the interactive estimate can change when the window is resized, zoom changes, or more content is measured. Each snapshot opens a fresh reader, waits for the requested position, and captures only the book area, not the sidebar or window chrome.
 
-Each invocation reports its lifetime peak physical footprint to standard error. The development budgets are 100 MiB for `--open` and `--snapshot`, and 48 MiB for `--thumbnail`. These are harness thresholds, not macOS Quick Look limits. The interactive command reports on close or quit; PNG commands exit nonzero if the peak exceeds the budget or cannot be measured. A PNG may already have been written when the budget is checked.
+`--thumbnail` is a local harness command that writes the legacy filename-and-size placeholder. It does not use or register a Finder extension.
+
+The book pane fills the preview height. The left sidebar is always visible in interactive previews and opens in Thumbnails mode. Use the list and grid icons at the top to switch between Contents and Thumbnails. The estimated page indicator (“1 of 130”) stays pinned below the scrolling list in either mode. Up/Down steps pages when Quick Look forwards those keys to the focused thumbnail list; if Finder keeps the keys, use thumbnail clicks or `--open`. Offscreen snapshots use a full-size book pane without the sidebar.
+
+The EPUB reader’s Page Thumbnails sidebar reuses previously rendered images from the current preview. It holds up to 20 images in memory and stores up to 256 PNGs (8 MiB total) in a private temporary directory. Browsing the list does not load chapters just for thumbnails. Closing the preview or switching books clears the cache; changes to size, zoom, or appearance do not reuse thumbnails from an incompatible layout. This is separate from Finder file thumbnails.
+
+Generate an EPUB 3 archive and matching unpacked book with `python3 Tests/Fixtures/make_epub.py "$work/generated" --sections 320`. Use either generated book with `--page-count` and `--snapshot`; no books are bundled in the repository.
+
+Use `python3 Tests/Fixtures/make_epub.py "$work/oversized" --oversized` to generate an archive and matching directory with one 4.62 MB chapter, cross-window fragment links, and local assets. To test direct jumps past other long chapters, use `python3 Tests/Fixtures/make_epub.py "$work/multiple" --sections 8 --oversized-sections 2 4 8`. Oversized XHTML is split into temporary render windows when you scroll or jump to it, not when the book opens. Complex lists and tables can lose layout continuity at a window boundary.
+
+Inspect the first, middle, last, and far-jump PNGs for the expected book content. For failure checks, these commands should report a diagnostic on standard error and exit nonzero without writing a new PNG:
+
+```sh
+"$exe" --snapshot "$input" --page "$(( pages + 1 ))" --out "$work/bounds.png"
+printf 'not an EPUB\n' > "$work/broken.epub"
+"$exe" --snapshot "$work/broken.epub" --page 1 --out "$work/broken.png"
+"$exe" --snapshot "$input" --page 1 --out "$work/missing-directory/unwritable.png"
+BOOKLOOK_TEST_RENDER_TIMEOUT=1 "$exe" --snapshot "$input" --page 1 --out "$work/timeout.png"
+```
+
+The last command (Debug only) forces the timeout error path; normally the offscreen reader has 30 seconds to finish. Thumbnail sizes remain 1 to 2048 pixels. Remove the temporary directory when finished.
+
+Each valid command reports the host process's lifetime peak physical footprint to standard error. The development budgets are 100 MiB for `--open`, `--snapshot`, and `--page-count`, and 48 MiB for `--thumbnail`. These are harness thresholds, not macOS Quick Look limits. `--open` reports on close or quit; the other commands exit nonzero if the peak exceeds the budget or cannot be measured. A PNG may already have been written when the budget is checked.
+
+The host peak does not include WebKit subprocesses. For a long interactive run, identify the associated WebKit processes in Activity Monitor and measure their footprints separately (for example, `footprint <pid>` while the reader is open). Compare repeated passes through the book; a single subprocess measurement is not a lifetime peak.
 
 In Debug builds, set `BOOKLOOK_TEST_BUDGET_BYTES=1` on a PNG command to exercise the over-budget path without allocating a large bitmap.
+
+The preview and host have the client-network entitlement because macOS otherwise refused to start their sandboxed WebKit helper. The reader still blocks external book resources and navigation.

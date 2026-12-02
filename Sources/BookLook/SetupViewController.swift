@@ -9,7 +9,7 @@ final class SetupViewController: NSViewController {
         let heading = NSTextField(labelWithString: "BookLook")
         heading.font = .systemFont(ofSize: 26, weight: .semibold)
         let instructions = NSTextField(wrappingLabelWithString:
-            "In System Settings → General → Login Items & Extensions → Quick Look, enable the BookLook extensions.")
+            "In System Settings → General → Login Items & Extensions → Quick Look, enable the BookLook preview extension.")
         let usage = NSTextField(wrappingLabelWithString:
             "Then select an EPUB in Finder and press Space to open Quick Look.")
         usage.textColor = .secondaryLabelColor

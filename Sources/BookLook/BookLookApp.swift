@@ -12,7 +12,7 @@ struct BookLookApp {
     }
 
     static func runWindow(title: String, controller: NSViewController, size: NSSize,
-                          onQuit: (() -> Void)? = nil) {
+                          onLaunch: (() -> Void)? = nil, onQuit: (() -> Void)? = nil) {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         let menu = NSMenu()
@@ -28,7 +28,8 @@ struct BookLookApp {
         menu.addItem(fileItem)
         app.mainMenu = menu
 
-        let delegate = WindowDelegate(title: title, controller: controller, size: size, onQuit: onQuit)
+        let delegate = WindowDelegate(title: title, controller: controller, size: size,
+                                      onLaunch: onLaunch, onQuit: onQuit)
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
     }
@@ -37,9 +38,12 @@ struct BookLookApp {
 @MainActor
 private final class WindowDelegate: NSObject, NSApplicationDelegate {
     private let window: NSWindow
+    private let onLaunch: (() -> Void)?
     private let onQuit: (() -> Void)?
 
-    init(title: String, controller: NSViewController, size: NSSize, onQuit: (() -> Void)?) {
+    init(title: String, controller: NSViewController, size: NSSize,
+         onLaunch: (() -> Void)?, onQuit: (() -> Void)?) {
+        self.onLaunch = onLaunch
         self.onQuit = onQuit
         window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -55,6 +59,8 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         window.makeKeyAndOrderFront(nil)
+        window.contentView?.layoutSubtreeIfNeeded()
+        onLaunch?()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

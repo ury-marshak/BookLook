@@ -1,8 +1,9 @@
 # BookLook: Quick Look for EPUB and DjVu
 
 ## What this is
-macOS Quick Look extensions (spacebar preview + Finder thumbnails) for `.epub` and
-`.djvu`/`.djv` files, packaged in a small host app called BookLook. Personal project,
+A macOS Quick Look preview extension for `.epub`, packaged in a small host app
+called BookLook. EPUBs open with Space in Finder; BookLook does not supply their
+file thumbnails. DjVu (`.djvu`/`.djv`) is planned in Phase 3. Personal project,
 not distributed (yet).
 
 The implementation roadmap is in `roadmap.md`. This file describes what we're building and how to work.
@@ -10,14 +11,16 @@ The implementation roadmap is in `roadmap.md`. This file describes what we're bu
 ## Target experience: match stock PDF Quick Look
 - Continuous vertical scrolling through the **entire** document. Never truncate it or
   show only the first pages.
-- Page indicator ("12 of 340") and a collapsible sidebar for navigation: page thumbnails
-  for DjVu, the table of contents (plus position markers) for EPUB.
+- EPUB: an always-visible left sidebar with Contents and Page Thumbnails icons at the
+  top and the estimated page indicator ("12 of 340") pinned to the bottom. The book
+  pane uses the full preview height. DjVu: a collapsible page-thumbnail sidebar.
 - Zoom: pinch, ⌘+ / ⌘− / ⌘0. Page Up/Down, Home/End, trackpad/scroll wheel.
 - Text selection and copy where the document has text (EPUB always, DjVu if it has a text layer).
 - Follows light/dark mode. The first screen appears almost immediately; the rest loads in the background.
-- Don't override Quick Look's own keys: space closes the panel, arrow keys switch files
-  in Finder, Esc closes.
-- Thumbnails: the book cover (EPUB) or first page (DjVu).
+- Leave Space and Esc to Quick Look, and leave arrow keys to Finder except for Up/Down
+  delivered to the focused EPUB page-thumbnail list, where they step through the book.
+  Finder forwarding of those keys is a deferred follow-up in `roadmap.md`.
+- Finder file thumbnails for EPUB are out of scope. The in-preview sidebar stays.
 
 ## Large documents: windowed loading, not caps
 - Keep only a window of content loaded at a time (e.g. a few hundred pages or the
@@ -67,23 +70,23 @@ The implementation roadmap is in `roadmap.md`. This file describes what we're bu
 - Robust on bad input: malformed files get a clean error view, never a hang or crash.
 
 ## Host app doubles as a test harness
-Besides explaining how to enable the extensions, the host app supports:
+Besides explaining how to enable the preview extension, the host app supports:
 - `BookLook.app/Contents/MacOS/BookLook --open <file>` hosts the same preview view
   controller in a normal window, for interactive testing outside Quick Look.
 - `--snapshot <file> --page N --out <png>` renders the preview at a given page/position
-  to a PNG and exits. `--thumbnail <file> --size N --out <png>` does the same for
-  thumbnails. Use these to check your own output.
+  to a PNG and exits. `--thumbnail <file> --size N --out <png>` writes a local
+  placeholder PNG and does not use or register a Finder thumbnail provider.
 - The harness should apply a memory budget similar to Quick Look's and log peak memory,
   so overruns show up before Quick Look silently kills the extension.
 
 ## Build & test loop (run it yourself after every change)
 1. `xcodegen generate`
 2. `xcodebuild -scheme BookLook -configuration Debug -derivedDataPath ./build build`
-3. Harness snapshots for the first, middle and last pages of every sample, plus a jump
-   to a far section and thumbnails. Inspect the PNGs.
-4. Replace the app in `~/Applications`, then `open` it once so the extensions register.
-5. `pluginkit -m -v -p com.apple.quicklook.preview | grep booklook` (and
-   `-p com.apple.quicklook.thumbnail`), which must list the extensions.
+3. Harness snapshots for the first, middle and last pages of each supported sample,
+   plus a jump to a far section. Inspect the PNGs.
+4. Replace the whole app in `~/Applications`, then open it once to register the preview.
+5. `pluginkit -m -v -i local.booklook.preview` must show the installed preview;
+   `pluginkit -m -v -i local.booklook.thumbnail` must show no legacy provider.
 6. `qlmanage -r && qlmanage -r cache`, then try `qlmanage -p samples/<file>`. It's a
    best-effort check: if it doesn't call our extension, rely on the harness and ask me
    to check in Finder.
