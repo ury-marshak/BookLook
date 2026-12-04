@@ -11,6 +11,7 @@ BookLook opens EPUBs in Finder Quick Look, but cannot preview DjVu scans. Phase 
 - Select and copy embedded text when present. Show clear unavailable-page states when an indirect document needs inaccessible components, and clean errors for unreadable files.
 - Keep the preview open when an individual scan exceeds the decoder's memory budget. Show “Page too big” in that numbered page's slot and let the reader continue to other pages.
 - Add DjVu to the existing interactive and offscreen harness commands, using one-based document pages rather than EPUB's estimated screens.
+- Set the arm64 deployment minimum to macOS 15 (Sequoia) for EPUB and DjVu builds. This changes build settings, not preview behavior.
 
 ## Capabilities
 

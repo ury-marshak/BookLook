@@ -39,6 +39,11 @@ BlDjVuPage *bl_djvu_start_page(BlDjVuDocument *document, int index);
 BlDjVuStatus bl_djvu_page_state(BlDjVuPage *page);
 void bl_djvu_release_page(BlDjVuPage *page);
 
+// Ordered text leaf records: raw box edges, separator (0=space, 1=newline),
+// byte length (six Int32s total), then UTF-8 bytes. Empty success means no text.
+#define BL_DJVU_TEXT_LIMIT (128 * 1024)
+BlDjVuStatus bl_djvu_text(BlDjVuDocument *document, int index, uint8_t *buffer, size_t *size);
+
 // Top-left, row-major packed RGB. The caller owns the output buffer.
 int bl_djvu_render(BlDjVuPage *page, int page_width, int page_height,
                    int x, int y, int width, int height, uint8_t *buffer, size_t capacity);

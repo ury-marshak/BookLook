@@ -1,7 +1,7 @@
 name: BookLook
 options:
   deploymentTarget:
-    macOS: '14.0'
+    macOS: '15.0'
 settings:
   base:
     ARCHS: arm64
@@ -43,6 +43,7 @@ targets:
     sources: [Sources/BookLook]
     settings:
       base:
+        INFOPLIST_FILE: Config/BookLook-Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: local.booklook
         CODE_SIGN_ENTITLEMENTS: Config/WebPreview.entitlements
         LD_RUNPATH_SEARCH_PATHS:
@@ -54,15 +55,17 @@ targets:
         codeSign: true
       - target: BookLookPreview
         embed: true
+      - target: BookLookDjVuService
+        embed: true
+        link: false
+        codeSign: true
 
   BookLookKit:
     type: framework
     platform: macOS
-    sources: [Sources/BookLookKit]
+    sources: [Sources/BookLookKit, Sources/DjVuIPC]
     dependencies:
       - package: ZIPFoundation
-      - package: DjVuCodec
-        product: CDjVuCodec
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: local.booklook.kit
@@ -79,6 +82,47 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: local.booklook.preview
         CODE_SIGN_ENTITLEMENTS: Config/WebPreview.entitlements
         INFOPLIST_FILE: Config/Preview-Info.plist
+    dependencies:
+      - target: BookLookDjVuService
+        embed: true
+        link: false
+        codeSign: true
+
+  BookLookDjVuService:
+    type: xpc-service
+    platform: macOS
+    sources: [Sources/BookLookDjVuService, Sources/DjVuIPC]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.booklook.djvu-service
+        INFOPLIST_FILE: Config/DjVuService-Info.plist
+        CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+        CODE_SIGNING_REQUIRED: YES
+        SKIP_INSTALL: YES
+    dependencies:
+      - target: BookLookDjVuWorker
+        embed: true
+        link: false
+        codeSign: true
+        copy:
+          destination: executables
+
+  BookLookDjVuWorker:
+    type: tool
+    platform: macOS
+    sources: [Sources/BookLookDjVuWorker]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.booklook.djvu-service.worker
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: Config/DjVuWorker.entitlements
+        CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+        CODE_SIGNING_REQUIRED: YES
+        OTHER_CODE_SIGN_FLAGS: '$(inherited) -i $(PRODUCT_BUNDLE_IDENTIFIER)'
+        SKIP_INSTALL: YES
+    dependencies:
+      - package: DjVuCodec
+        product: CDjVuCodec
 
   BookLookKitTests:
     type: bundle.unit-test

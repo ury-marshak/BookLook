@@ -1,11 +1,13 @@
 #include "DjVuCodec.h"
 #include "DjVuLibre/ddjvuapi.h"
+#include "DjVuLibre/miniexp.h"
 
 #include <cstring>
 #include <new>
 
 // This private constructor bypasses both the upstream pathname and push-stream modes.
 extern "C" ddjvu_document_t *booklook_ddjvu_create_fd(ddjvu_context_t *context, int fd);
+extern "C" int booklook_ddjvu_is_blank(ddjvu_page_t *page);
 
 struct BlDjVuDocument {
     ddjvu_context_t *context = nullptr;
@@ -41,6 +43,56 @@ void drain(BlDjVuDocument *session) {
 bool validIndex(BlDjVuDocument *session, int index) {
     return index >= 0 && index < ddjvu_document_get_pagenum(session->document);
 }
+struct TextWriter {
+    uint8_t *out;
+    size_t remaining;
+    int cells = 32768;
+    int line = 0;
+    int previousLine = -1;
+
+    bool take(miniexp_t &list, miniexp_t &head) {
+        if (--cells < 0 || !miniexp_consp(list)) return false;
+        head = miniexp_car(list);
+        list = miniexp_cdr(list);
+        return true;
+    }
+
+    bool zone(miniexp_t list, int parent) {
+        const char *types[] = {"page", "column", "region", "para", "line", "word"};
+        miniexp_t head;
+        if (!take(list, head) || !miniexp_symbolp(head)) return false;
+        int type = 0;
+        while (type < 6 && strcmp(miniexp_to_name(head), types[type]) != 0) ++type;
+        if (type == 6 || type <= parent || (parent < 0 && type != 0)) return false;
+        if (type <= 4) ++line;
+        int32_t record[6] = {};
+        for (int i = 0; i < 4; ++i) {
+            if (!take(list, head) || !miniexp_numberp(head)) return false;
+            record[i] = miniexp_to_int(head);
+        }
+        if (list == miniexp_nil) return true;
+        if (!take(list, head)) return false;
+        if (miniexp_stringp(head)) {
+            if (list != miniexp_nil) return false;
+            const char *text = nullptr;
+            const size_t n = miniexp_to_lstr(head, &text);
+            if (!n || record[0] >= record[2] || record[1] >= record[3]) return true;
+            if (remaining < sizeof(record) || n > remaining - sizeof(record)) return false;
+            record[4] = previousLine == line ? 0 : 1;
+            record[5] = static_cast<int32_t>(n);
+            memcpy(out, record, sizeof(record));
+            memcpy(out + sizeof(record), text, n);
+            out += sizeof(record) + n;
+            remaining -= sizeof(record) + n;
+            previousLine = line;
+            return true;
+        }
+        do {
+            if (!zone(head, type)) return false;
+        } while (list != miniexp_nil && take(list, head));
+        return list == miniexp_nil;
+    }
+};
 }
 
 const char *bl_djvu_version(void) { return ddjvu_get_version_string(); }
@@ -91,6 +143,26 @@ BlDjVuStatus bl_djvu_page_info(BlDjVuDocument *session, int index, BlDjVuPageInf
     } catch (...) { return BL_DJVU_UNREADABLE; }
 }
 
+BlDjVuStatus bl_djvu_text(BlDjVuDocument *session, int index, uint8_t *buffer, size_t *size) {
+    try {
+        drain(session);
+        if (!validIndex(session, index)) return BL_DJVU_UNREADABLE;
+        if (ddjvu_document_get_type(session->document) == DDJVU_DOCTYPE_INDIRECT) return BL_DJVU_UNAVAILABLE;
+        const auto expr = ddjvu_document_get_pagetext(session->document, index, "word");
+        if (expr == miniexp_dummy) return BL_DJVU_PENDING;
+        if (expr == miniexp_nil) { *size = 0; return BL_DJVU_READY; }
+        struct Release {
+            ddjvu_document_t *document;
+            miniexp_t value;
+            ~Release() { ddjvu_miniexp_release(document, value); }
+        } release{session->document, expr};
+        TextWriter writer{buffer, BL_DJVU_TEXT_LIMIT};
+        if (!writer.zone(expr, -1)) return BL_DJVU_UNREADABLE;
+        *size = BL_DJVU_TEXT_LIMIT - writer.remaining;
+        return BL_DJVU_READY;
+    } catch (...) { return BL_DJVU_UNREADABLE; }
+}
+
 BlDjVuPage *bl_djvu_start_page(BlDjVuDocument *session, int index) {
     BlDjVuPageInfo info{};
     if (bl_djvu_page_info(session, index, &info) != BL_DJVU_READY) return nullptr;
@@ -133,6 +205,10 @@ int bl_djvu_render(BlDjVuPage *page, int page_width, int page_height,
         const auto ok = ddjvu_page_render(page->page, DDJVU_RENDER_COLOR, &page_rect, &tile,
                                           format, stride, reinterpret_cast<char *>(buffer));
         ddjvu_format_release(format);
+        if (!ok && booklook_ddjvu_is_blank(page->page)) {
+            std::memset(buffer, 255, stride * static_cast<size_t>(height));
+            return 1;
+        }
         return ok;
     } catch (...) {
         if (format) ddjvu_format_release(format);

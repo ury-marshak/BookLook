@@ -187,14 +187,102 @@ layer exists. Indirect documents explain any pages unavailable to the sandbox.
 An over-budget page shows **Page too big** and another page renders in the same
 preview. Finder opens `.djvu` and `.djv` through the preview extension.
 
-**Apply checkpoint:** OpenSpec task 1.1 is complete. `BookLookKit` builds for
-arm64/macOS 14 with static DjVuLibre and libjpeg-turbo. The decoder is not wired
-into the EPUB-only UI or Finder extension yet.
+**Apply checkpoint:** OpenSpec tasks 1.1–4.1 are complete; Finder worked on
+macOS 26.5.2. The deployment floor is now macOS 15 (Sequoia), not 14.
+This is a build-setting change to keep the release before Tahoe in scope
+without rewriting the reader or decoder. The arm64 build links DjVuLibre and
+libjpeg-turbo only into the sandbox-inheriting worker. Both the host and
+preview extension bundle a signed XPC supervisor and worker. The signed
+host sent a read-only descriptor for the 544-page sample and got the correct
+count twice through the same connection, using two separately reaped workers
+(`build/djvu-task-1.3.log`).
+The new signed app passed all 35 tests on macOS 26.5.2; the app, framework,
+preview extension, and both copies of the supervisor and worker declare
+a macOS 15.0 minimum. The installed preview still reaches its nested worker
+(`build/macos15-worker.log` and `build/macos15-extension.log`).
 
-Task 1.2 is still open. The descriptor prototype reached page 1,801 in a 927 MiB
-test bundle with 11,044 bytes of input reads; a readable indirect index reported
-both pages unavailable without opening either sibling. Standalone and bundled
-DjVu pages, internal shared dictionaries, and a small JPEG layer rendered.
+The signed worker lifecycle check rendered the large JPEG layer, rejected
+invalid tile dimensions and truncated input, and exercised cancellation and
+connection replacement. Logs showed 11 workers, four killed and reaped on
+cancellation, with no overlapping worker lifetimes (`build/djvu-task-1.4-processes.log`).
+
+Under the signed host sandbox, `proc_pidinfo` returned resident size for the
+worker; `proc_pid_rusage` did not provide a usable physical-footprint reading.
+The 4,200 × 4,200 JPEG page rendered at about 110 MiB sampled resident peak
+under the 512 MiB threshold. A low Debug-only threshold triggered a confirmed
+kill and reap, then a fresh worker rendered page 2 on the same connection.
+A worker that killed itself was reported separately as a generic failure
+(`build/djvu-task-1.5-processes.log`). The threshold is sampled, not an
+allocator cap.
+
+Task 1.2 is complete. The descriptor check reached page 1,801 in a 927 MiB
+test bundle with 11,044 bytes of `pread` input and 3.52 MiB peak standalone
+footprint. Both pages of a readable indirect index were unavailable without
+opening either sibling. Standalone and bundled DjVu pages, internal shared
+dictionaries, and a small JPEG layer rendered. See `build/djvu-task-1.2.log`.
+
+Task 2.1 passed in the signed offscreen reader. With the 544-page sample’s
+last scan rotated, the reader jumped from page 1 to 543 with fewer than ten
+measured pages, preserved the page-544 anchor on resize, and returned to page 1
+(`build/djvu-task-2.1.log`).
+
+Task 2.2 passed in the signed reader. A numbered budget error persisted on
+revisit, the following page rendered in the same reader, and an unexplained
+worker stop produced the generic page message. The rotated stripes matched
+the expected top-to-bottom colors, zoom replaced provisional images with
+higher-resolution tiles, and the tile cache stayed below 16 MiB. See
+`build/djvu-task-2.2.log` and `build/djvu-reader-tiles/`.
+
+Task 2.3 passed in the signed reader. Sidebar-only scrolling left the reader
+at page 1, a not-yet-rendered row jumped to page 520, and the selection
+followed the reader. Collapse and reopen kept the same anchor. Only visible
+rows were requested, behind the viewport tiles. See `build/djvu-task-2.3.log`.
+
+Task 2.4 passed in the signed reader using three known word boxes. Text boxes
+aligned in both file orientations and at fit and zoom; Copy kept Unicode and
+source reading order, and the image-only page remained readable without a
+selection. See `build/djvu-task-2.4.log`.
+
+Tasks 3.1 and 3.2 passed: the host and preview use shared format routing;
+switching readers and resizing passed XCTest. The signed harness returned
+544 pages for both suffixes, wrote first, middle, far and last PNGs, and
+returned nonzero without a PNG for an unavailable page, invalid page,
+timeout, unwritable output and budget stop. The EPUB counts (49 and 241 at
+the snapshot layout), snapshots, and local placeholder command still passed.
+See `build/djvu-task-3.2-final.log`, `build/djvu-harness/`, and
+`build/djvu-epub-regression-final/`.
+
+Task 4.1 passed: 35 XCTest tests, signed PNG inspection for all three local
+books, and 544 pages reached and rendered in each direction in one UI process.
+An INFO-only page is white, not a render failure. Detaching raster data from
+IPC buffers and disabling redundant AppKit image caching kept the final UI
+lifetime peak at 98,829,176 B (94.3 MiB) against 100 MiB; retained packed
+tiles peaked at 1.5 MiB. The 927 MiB, 1,801-page fixture supported a cold
+sidebar jump to 1,800, zoom, and rapid document replacement. The traversal
+supervisor reaped all 2,726 workers it started, including 1,077 stopped on
+cancellation. Its physical footprint was 7,225,752 B; normal workers peaked
+at 14,532,608 B sampled resident size against 512 MiB. See
+`build/djvu-task-4.1-traversal.log` and `build/djvu-task-4.1-processes.log`.
+
+Task 4.2 is closed: the signed app is installed in `~/Applications`. PlugInKit
+selected its preview and found no BookLook file-thumbnail provider. Actual
+`qlmanage` runs for `.djvu` and `.djv` reached the installed preview extension’s
+nested XPC supervisor. A 16,000 × 16,000 JPEG test scan crossed the default
+budget at 537,116,672 B resident size; the supervisor killed and reaped that
+worker and reaped further successful workers in the same extension session
+(`build/finder-djvu/extension-budget.log`). Separately, the user confirmed
+the Finder check worked and reported that page rendering felt slow. Both
+suffixes resolve to the expected UTI on this Mac, where DjView exports it.
+Testing on a Mac without DjView or another DjVu type exporter was cancelled
+by the user; the imported fallback remains implemented but unverified.
+macOS 15 runtime is also unverified. Manual Finder test files are
+`build/finder-djvu/Sample-book.djv` and `build/finder-djvu/Page-budget.djvu`.
+
+**Performance follow-up:** Use one disposable worker per visible page render
+instead of launching one per tile. Measure time to the first visible tile and
+to a fully rendered viewport, and verify that batching preserves the memory
+budget, cancellation, and page-local failure recovery.
+
 A valid 4,200 × 4,200 JPEG layer, however, reached 104.5 MiB peak process footprint
 for a 240 × 320 output. The decoder builds a full RGB stream and then a full pixmap,
 so output tiling alone cannot enforce the 100 MiB development budget. See the
@@ -215,6 +303,5 @@ workers held about 1,027 MiB and 2,052 MiB of physical footprint for eight
 seconds, exited normally without a supervisor signal, and the same preview
 and supervisor processes rendered page 2 with fresh workers. No OOM kill
 was observed. This does not establish behavior under OS memory pressure,
-production memory bounds, or macOS 14 runtime compatibility. The production
-design above is approved for Phase 3; the descriptor gate (task 1.2) and
-production worker tasks remain open.
+production memory bounds, or runtime compatibility on older macOS releases. The production
+design above is approved for Phase 3.

@@ -1,6 +1,8 @@
 # BookLook
 
-BookLook provides a Space-bar Quick Look preview for EPUBs on macOS. It does not supply Finder file thumbnails; the Page Thumbnails sidebar inside the preview is independent.
+BookLook provides a Space-bar Quick Look preview for EPUB and DjVu (`.djvu` and `.djv`) on Apple Silicon Macs. It does not supply Finder file thumbnails; the thumbnail sidebars are part of the preview.
+
+Deployment minimum: macOS 15 Sequoia. Runtime verified on macOS 26.5.2; not yet tested on Sequoia.
 
 ## Build
 
@@ -48,6 +50,18 @@ The EPUB reader’s Page Thumbnails sidebar reuses previously rendered images fr
 Generate an EPUB 3 archive and matching unpacked book with `python3 Tests/Fixtures/make_epub.py "$work/generated" --sections 320`. Use either generated book with `--page-count` and `--snapshot`; no books are bundled in the repository.
 
 Use `python3 Tests/Fixtures/make_epub.py "$work/oversized" --oversized` to generate an archive and matching directory with one 4.62 MB chapter, cross-window fragment links, and local assets. To test direct jumps past other long chapters, use `python3 Tests/Fixtures/make_epub.py "$work/multiple" --sections 8 --oversized-sections 2 4 8`. Oversized XHTML is split into temporary render windows when you scroll or jump to it, not when the book opens. Complex lists and tables can lose layout continuity at a window boundary.
+
+### DjVu
+
+Stage a `.djvu` or `.djv` in the same container and use `--open`, `--page-count`, and `--snapshot` as above. DjVu counts and snapshot targets are exact, one-based document pages. The numbered sidebar can be collapsed; click a row to jump even before its thumbnail has loaded. You can select and copy text where the scan has a hidden text layer.
+
+Only data inside the selected DjVu file is available. An indirect index can show its page count, but its external page files are unavailable. A decoder that crosses the monitored 512 MiB worker budget is stopped, and only its page shows **Page too big**. Other decoder failures show a generic page error; navigating to another page starts a fresh worker. The 100 MiB preview target is separate from the worker budget.
+
+Use `bash Tests/Fixtures/check_djvu_harness.sh <544-page-bundle.djvu> <indirect-index.djvu>` for signed Debug checks of both suffixes, snapshots, and error paths. `bash Tests/Fixtures/check_djvu_text.sh` and `bash Tests/Fixtures/check_djvu_tiles.sh` generate their own small fixtures. The scripts use local DjVu command-line utilities and ImageMagick for fixture preparation and inspection only. In a Debug `--snapshot` command, `BOOKLOOK_TEST_DJVU_BUDGET=1` exercises the worker-budget error and should leave no PNG.
+
+For a manual Finder recovery check, run `bash Tests/Fixtures/make_djvu_budget_fixture.sh "$PWD/build/page-budget.djvu"` (requires `cjpeg`, `djvumake`, `djvm`, `c44`, and ImageMagick). The two-page book should show **Page too big** on page 1 and display the small scan on page 2 without closing Quick Look. The fixture is intentionally large when decoded; use the sandboxed BookLook preview to open it.
+
+### Harness diagnostics
 
 Inspect the first, middle, last, and far-jump PNGs for the expected book content. For failure checks, these commands should report a diagnostic on standard error and exit nonzero without writing a new PNG:
 

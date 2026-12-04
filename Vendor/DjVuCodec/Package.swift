@@ -42,7 +42,7 @@ let jpegSources = [
 
 let package = Package(
     name: "DjVuCodec",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS("15.0")],
     products: [.library(name: "CDjVuCodec", type: .static, targets: ["CDjVuCodec"])],
     targets: [
         .target(

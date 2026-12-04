@@ -2540,6 +2540,33 @@ ddjvu_page_render(ddjvu_page_t *page,
   return 0;
 }
 
+// A successfully decoded INFO-only scan is an intentional blank, not a failed tile.
+// Keep other no-pixel cases (including unsupported image layers) as errors.
+extern "C" int
+booklook_ddjvu_is_blank(ddjvu_page_t *page)
+{
+  G_TRY
+    {
+      if (ddjvu_page_decoding_status(page) == DDJVU_JOB_OK && page->img)
+        {
+          GP<DjVuFile> file = page->img->get_djvu_file();
+          if (file && file->is_data_present())
+            {
+              GP<IFFByteStream> iff = IFFByteStream::create(file->get_init_data_pool()->get_stream());
+              GUTF8String id;
+              // FORM's 4-byte type plus one 8-byte chunk header and 10-byte INFO.
+              return iff->get_chunk(id) == 22 && id == "FORM:DJVU" &&
+                     iff->get_chunk(id) == 10 && id == "INFO";
+            }
+        }
+    }
+  G_CATCH_ALL
+    {
+    }
+  G_ENDCATCH;
+  return 0;
+}
+
 
 // ----------------------------------------
 // Thumbnails

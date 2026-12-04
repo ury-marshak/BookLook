@@ -61,6 +61,60 @@ enum PreviewHarness {
 
     static func run(_ arguments: [String]) -> Int32 {
         do {
+            #if DEBUG
+            if arguments.count == 2, arguments[0] == "--djvu-worker-check" {
+                try DjVuWorkerCheck.run(URL(fileURLWithPath: arguments[1]))
+                return EXIT_SUCCESS
+            }
+            if arguments.count == 3, arguments[0] == "--djvu-worker-lifecycle-check" {
+                try DjVuWorkerCheck.lifecycle(URL(fileURLWithPath: arguments[1]),
+                                              truncated: URL(fileURLWithPath: arguments[2]))
+                return EXIT_SUCCESS
+            }
+            if arguments.count == 2, arguments[0] == "--djvu-worker-memory-check" {
+                try DjVuWorkerCheck.memory(URL(fileURLWithPath: arguments[1]))
+                return EXIT_SUCCESS
+            }
+            if arguments.count == 2, arguments[0] == "--djvu-reader-check" {
+                let input = URL(fileURLWithPath: arguments[1])
+                try runOffscreen(controller: DjVuPreviewController(),
+                                 open: { $0.open(input, showsSidebar: false) }, stop: { $0.stop() }) { reader in
+                    try await DjVuReaderCheck.geometry(reader)
+                }
+            }
+            if arguments.count == 3, arguments[0] == "--djvu-tiles-check" {
+                let input = URL(fileURLWithPath: arguments[1])
+                let output = URL(fileURLWithPath: arguments[2], isDirectory: true)
+                try runOffscreen(controller: DjVuPreviewController(),
+                                 open: { $0.open(input, showsSidebar: false) }, stop: { $0.stop() }) { reader in
+                    try await DjVuReaderCheck.tiles(reader, output: output)
+                }
+            }
+            if arguments.count == 3, arguments[0] == "--djvu-sidebar-check" {
+                let input = URL(fileURLWithPath: arguments[1])
+                let output = URL(fileURLWithPath: arguments[2], isDirectory: true)
+                try runOffscreen(controller: DjVuPreviewController(),
+                                 open: { $0.open(input) }, stop: { $0.stop() }) { reader in
+                    try await DjVuReaderCheck.sidebar(reader, output: output)
+                }
+            }
+            if arguments.count == 3, arguments[0] == "--djvu-text-check" {
+                let input = URL(fileURLWithPath: arguments[1])
+                let output = URL(fileURLWithPath: arguments[2], isDirectory: true)
+                try runOffscreen(controller: DjVuPreviewController(),
+                                 open: { $0.open(input, showsSidebar: false) }, stop: { $0.stop() }) { reader in
+                    try await DjVuReaderCheck.text(reader, output: output)
+                }
+            }
+            if arguments.count == 3, arguments[0] == "--djvu-traversal-check" {
+                let input = URL(fileURLWithPath: arguments[1])
+                let large = URL(fileURLWithPath: arguments[2])
+                try runOffscreen(controller: DjVuPreviewController(),
+                                 open: { $0.open(input) }, stop: { $0.stop() }, timeoutSeconds: 720) { reader in
+                    try await DjVuReaderCheck.traversal(reader, large: large)
+                }
+            }
+            #endif
             let command = try Command(arguments)
             var reportOnExit = true
             defer {
@@ -68,32 +122,20 @@ enum PreviewHarness {
             }
             switch command {
             case let .open(input):
-                let controller = EPUBPreviewController()
+                let preview = BookPreview(url: input)
                 reportOnExit = false
-                BookLookApp.runWindow(title: input.lastPathComponent, controller: controller,
+                BookLookApp.runWindow(title: input.lastPathComponent, controller: preview.controller,
                                       size: readerSize, onLaunch: {
-                    controller.open(input)
+                    preview.open(input)
                 }, onQuit: {
-                    controller.stop()
+                    preview.stop()
                     _ = HarnessMemory.report(.open)
                 })
                 return EXIT_SUCCESS
             case let .snapshot(input, page, output):
-                try runOffscreen(input) { controller in
-                    let count = try await pageCount(controller)
-                    guard (1...count).contains(page) else {
-                        throw HarnessError("Page \(page) is out of range; accepted pages: 1...\(count).")
-                    }
-                    let image = try await controller.snapshot(page: page)
-                    guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-                        throw HarnessError("Could not read the rendered preview image.")
-                    }
-                    try writePNG(NSBitmapImageRep(cgImage: cgImage), to: output)
-                }
+                try runOffscreenBook(input, page: page, output: output)
             case let .pageCount(input):
-                try runOffscreen(input) { controller in
-                    print(try await pageCount(controller))
-                }
+                try runOffscreenBook(input, page: nil, output: nil)
             case let .thumbnail(input, size, output):
                 let file = try readInput(input)
                 try writePNG(thumbnail(file, size: size), to: output)
@@ -116,20 +158,40 @@ enum PreviewHarness {
 
     private static let readerSize = NSSize(width: 800, height: 560)
 
-    private static func pageCount(_ controller: EPUBPreviewController) async throws -> Int {
-        let count = try await controller.snapshotPageCount()
-        guard count > 0 else { throw HarnessError("The reader reported no snapshot pages.") }
-        return count
+    private static func runOffscreenBook(_ input: URL, page: Int?, output: URL?) throws -> Never {
+        func finish(count: Int, snapshot: (Int) async throws -> NSImage) async throws {
+            guard count > 0 else { throw HarnessError("The reader reported no snapshot pages.") }
+            guard let page, let output else { print(count); return }
+            guard (1...count).contains(page) else {
+                throw HarnessError("Page \(page) is out of range; accepted pages: 1...\(count).")
+            }
+            let image = try await snapshot(page)
+            guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                throw HarnessError("Could not read the rendered preview image.")
+            }
+            try writePNG(NSBitmapImageRep(cgImage: cgImage), to: output)
+        }
+        switch BookPreview(url: input) {
+        case .epub(let reader):
+            try runOffscreen(controller: reader, open: { $0.open(input, showsSidebar: false) }, stop: { $0.stop() }) { reader in
+                try await finish(count: reader.snapshotPageCount()) { try await reader.snapshot(page: $0) }
+            }
+        case .djvu(let reader):
+            try runOffscreen(controller: reader, open: { $0.open(input, showsSidebar: false, snapshotOnly: true) },
+                             stop: { $0.stop() }) { reader in
+                try await finish(count: reader.snapshotPageCount()) { try await reader.snapshot(page: $0, canvas: readerSize) }
+            }
+        }
     }
-
-    private static func runOffscreen(_ input: URL,
-                                     operation: @escaping @MainActor (EPUBPreviewController) async throws -> Void) throws -> Never {
+    private static func runOffscreen<Reader: NSViewController>(controller: Reader,
+                            open: @escaping (Reader) -> Void, stop: @escaping (Reader) -> Void,
+                            timeoutSeconds: Int = 30,
+                            operation: @escaping @MainActor (Reader) async throws -> Void) throws -> Never {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         let delegate = OffscreenDelegate {
-            let controller = EPUBPreviewController()
             let size = readerSize
-            // WebKit needs a window for layout and capture, but it need not be ordered.
+            // Give the reader a window for layout without ordering it onscreen.
             let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                                   styleMask: [.borderless], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
@@ -138,7 +200,7 @@ enum PreviewHarness {
             window.contentView?.layoutSubtreeIfNeeded()
 
             @MainActor func finish(_ error: Error? = nil) -> Never {
-                controller.stop()
+                stop(controller)
                 window.contentViewController = nil
                 window.close()
                 if let error { reportError(error.localizedDescription) }
@@ -146,7 +208,7 @@ enum PreviewHarness {
                 exit(error == nil && withinBudget ? EXIT_SUCCESS : EXIT_FAILURE)
             }
 
-            let timeout = HarnessError("Timed out waiting for the EPUB reader to render.")
+            let timeout = HarnessError("Timed out waiting for the preview reader to render.")
             #if DEBUG
             if ProcessInfo.processInfo.environment["BOOKLOOK_TEST_RENDER_TIMEOUT"] == "1" {
                 finish(timeout)
@@ -155,11 +217,11 @@ enum PreviewHarness {
 
             // Use an independent deadline so a stuck WebKit callback cannot hold the CLI open.
             Task { @MainActor in
-                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                do { try await Task.sleep(for: .seconds(timeoutSeconds)) } catch { return }
                 finish(timeout)
             }
             Task { @MainActor in
-                controller.open(input, showsSidebar: false)
+                open(controller)
                 do { try await operation(controller) }
                 catch { finish(error) }
                 finish()

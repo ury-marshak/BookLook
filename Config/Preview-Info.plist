@@ -18,6 +18,7 @@
             <array>
                 <string>org.idpf.epub-container</string>
                 <string>com.apple.ibooks.epub</string>
+                <string>org.djvuzone.djvulibre.djvu</string>
             </array>
         </dict>
     </dict>
