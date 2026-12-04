@@ -2,18 +2,29 @@ import XCTest
 @testable import BookLookKit
 
 final class DjVuRequestTests: XCTestCase {
-    func testTileWireRoundTripAndByteLimit() throws {
-        let request = try XCTUnwrap(DjVuRequest(kind: .tile, page: 37, geometry: [2400, 3200, 1024, 2048, 1024, 1024]))
-        let received = try XCTUnwrap(DjVuRequest(data: request.data))
-        XCTAssertEqual(received.words, [2, 37, 2400, 3200, 1024, 2048, 1024, 1024])
-        XCTAssertEqual(received.responseBytes, 3 * 1024 * 1024)
+    func testStandaloneWireRoundTripAndByteLimits() throws {
+        let info = try XCTUnwrap(DjVuRequest(kind: .pageInfo, page: 37))
+        XCTAssertEqual(DjVuRequest(data: info.data)?.words, [1, 37, 0, 0, 0, 0, 0, 0])
+        XCTAssertTrue(info.acceptsResponse(bytes: 16))
+        XCTAssertFalse(info.acceptsResponse(bytes: 15))
+        let count = try XCTUnwrap(DjVuRequest(kind: .count, page: 0))
+        XCTAssertTrue(count.acceptsResponse(bytes: 4))
+        let text = try XCTUnwrap(DjVuRequest(kind: .text, page: 37))
+        XCTAssertTrue(text.acceptsResponse(bytes: 0))
+        XCTAssertTrue(text.acceptsResponse(bytes: 128 * 1024))
+        XCTAssertFalse(text.acceptsResponse(bytes: 128 * 1024 + 1))
     }
 
-    func testRejectsInvalidDimensionsAndTruncatedRequest() {
+    func testRejectsRemovedTileOpcodeAndInvalidStandaloneRequests() throws {
         XCTAssertNil(DjVuRequest(data: Data(count: 31)))
-        XCTAssertNil(DjVuRequest(kind: .tile, page: 0, geometry: [10000, 10000, 0, 0, 1025, 1024]))
-        XCTAssertNil(DjVuRequest(kind: .tile, page: 0, geometry: [100, 100, 99, 0, 2, 1]))
-        XCTAssertNil(DjVuRequest(kind: .tile, page: 0, geometry: [Int.max, 100, 0, 0, 1, 1]))
-        XCTAssertNil(DjVuRequest(kind: .pageInfo, page: -1, geometry: [0, 0, 0, 0, 0, 0]))
+        XCTAssertNil(DjVuRequest(kind: .pageInfo, page: -1))
+        XCTAssertNil(DjVuRequest(kind: .pageInfo, page: Int.max))
+        XCTAssertNil(DjVuRequest(kind: .count, page: 1))
+        var data = try XCTUnwrap(DjVuRequest(kind: .pageInfo, page: 0)).data
+        data[0] = 2
+        XCTAssertNil(DjVuRequest(data: data))
+        data[0] = 1
+        data[8] = 1
+        XCTAssertNil(DjVuRequest(data: data))
     }
 }

@@ -30,7 +30,7 @@ struct DjVuTileKey: Hashable {
         // even on very large monitors. Never decode beyond the source detail.
         let pixelScale = min(backingScale, sqrt(2_000_000 / max(1, viewport.width * viewport.height)))
         let scale = min(1, pixelScale * frame.width / CGFloat(info.width),
-                        CGFloat(DjVuRequest.maximumTargetSide) / CGFloat(max(info.width, info.height)))
+                        CGFloat(DjVuRasterBatch.maximumTargetSide) / CGFloat(max(info.width, info.height)))
         let w = max(1, Int((CGFloat(info.width) * scale).rounded()))
         let h = max(1, Int((CGFloat(info.height) * scale).rounded()))
         let sx = CGFloat(w) / frame.width
@@ -58,15 +58,31 @@ struct DjVuTileCache {
         order.filter { $0.page == page }.compactMap { key in images[key].map { (key, $0) } }
     }
 
-    mutating func insert(_ image: NSImage, key: DjVuTileKey, keeping visible: Set<DjVuTileKey>) {
-        remove(key)
-        while byteCount + key.byteCount > Self.budget, !order.isEmpty {
-            guard let obsolete = order.first(where: { !visible.contains($0) }) else { return }
-            remove(obsolete)
+    func canFit(_ keys: [DjVuTileKey], keeping visible: Set<DjVuTileKey>) -> Bool {
+        let incoming = Set(keys)
+        let protected = order.lazy.filter { visible.contains($0) && !incoming.contains($0) }
+        return protected.reduce(0) { $0 + $1.byteCount } + keys.reduce(0) { $0 + $1.byteCount } <= Self.budget
+    }
+
+    mutating func reserve(_ keys: [DjVuTileKey], keeping visible: Set<DjVuTileKey>,
+                          fallbackPages: ClosedRange<Int>) -> Bool {
+        guard canFit(keys, keeping: visible) else { return false }
+        for key in keys { remove(key) }
+        let incoming = keys.reduce(0) { $0 + $1.byteCount }
+        let dispensable = order.filter { !visible.contains($0) }
+        let evictionOrder = dispensable.filter { !fallbackPages.contains($0.page) }
+            + dispensable.filter { fallbackPages.contains($0.page) }
+        for key in evictionOrder where byteCount + incoming > Self.budget { remove(key) }
+        return true
+    }
+
+    // reserve() and commit() run synchronously on the main actor.
+    mutating func commit(_ keys: [DjVuTileKey], images newImages: [NSImage]) {
+        for (key, image) in zip(keys, newImages) {
+            images[key] = image
+            byteCount += key.byteCount
+            order.append(key)
         }
-        images[key] = image
-        byteCount += key.byteCount
-        order.append(key)
     }
 
     mutating func evict(outside pages: ClosedRange<Int>) {
@@ -75,6 +91,11 @@ struct DjVuTileCache {
 
     mutating func remove(page: Int) {
         for key in order where key.page == page { remove(key) }
+    }
+
+    mutating func discardProvisional(for target: DjVuTileKey) {
+        for key in order where key.page == target.page &&
+            (key.pixelsWide != target.pixelsWide || key.pixelsHigh != target.pixelsHigh) { remove(key) }
     }
 
     private mutating func remove(_ key: DjVuTileKey) {

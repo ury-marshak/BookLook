@@ -22,12 +22,13 @@ public final class DjVuPreviewController: NSViewController {
     private var openError: Error?
     private enum Work: Equatable {
         case measure(Int)
-        case tile(DjVuTileKey)
+        case raster(Int, [DjVuTileKey])
         case sidebarMeasure(Int)
         case text(Int)
         case thumbnail(Int, DjVuDecoderClient.Tile)
     }
     private var pending: (id: UUID, work: Work, token: UUID)?
+    private var cancellingRaster = false
     private var failures: [Int: String] = [:]
     private var cache = DjVuTileCache()
     private var pageWidth: CGFloat = 1
@@ -90,7 +91,8 @@ public final class DjVuPreviewController: NSViewController {
         scroll.contentView.postsBoundsChangedNotifications = true
         NotificationCenter.default.addObserver(self, selector: #selector(scrolled),
                                                name: NSView.boundsDidChangeNotification, object: scroll.contentView)
-        document.paint = { [weak self] in self?.draw($0) }
+        document.addSubview(document.viewport)
+        document.viewport.paint = { [weak self] in self?.draw($0) }
         document.selectText = { [weak self] point, extending in self?.selectText(at: point, extending: extending) }
         document.selectedText = { [weak self] in self?.selectedText }
         document.handleKey = { [weak self] in self?.handleKey($0) == true }
@@ -115,7 +117,7 @@ public final class DjVuPreviewController: NSViewController {
         setSidebarVisible(showsSidebar)
         caption.stringValue = "Opening DjVu…"
         self.snapshotOnly = snapshotOnly
-        document.status = "Opening DjVu…"
+        document.viewport.status = "Opening DjVu…"
         reflow()
         do {
             let file = try FileHandle(forReadingFrom: url)
@@ -128,7 +130,7 @@ public final class DjVuPreviewController: NSViewController {
                     guard let self, self.generation == generation else { return }
                     switch result {
                     case .success(let response):
-                        self.document.status = nil
+                        self.document.viewport.status = nil
                         self.layout = DjVuPageLayout(count: response.count)
                         self.sidebar.reset(count: response.count)
                         self.reflow()
@@ -161,7 +163,7 @@ public final class DjVuPreviewController: NSViewController {
         } as DjVuDecoderClient.PageInfo
         guard generation == self.generation else { throw DjVuDecoderClient.Failure.cancelled }
         let fit = min(canvas.width / CGFloat(info.width), canvas.height / CGFloat(info.height))
-        let scale = min(1, fit, CGFloat(DjVuRequest.maximumTileSide) / CGFloat(max(info.width, info.height)))
+        let scale = min(1, fit, CGFloat(DjVuRasterBatch.maximumTileSide) / CGFloat(max(info.width, info.height)))
         let width = max(1, Int((CGFloat(info.width) * scale).rounded(.down)))
         let height = max(1, Int((CGFloat(info.height) * scale).rounded(.down)))
         let tile = DjVuDecoderClient.Tile(pageWidth: width, pageHeight: height, x: 0, y: 0, width: width, height: height)
@@ -193,6 +195,7 @@ public final class DjVuPreviewController: NSViewController {
         client = nil
         file = nil
         pending = nil
+        cancellingRaster = false
         failures = [:]
         cache = DjVuTileCache()
         settle?.cancel()
@@ -200,6 +203,8 @@ public final class DjVuPreviewController: NSViewController {
         zoom = 1
         #if DEBUG
         injectedPageFailure.removeAll()
+        testRasterCommitCount = 0
+        testLastRasterCommit = nil
         #endif
         layout = DjVuPageLayout(count: 0)
         thumbnailInfo = nil
@@ -207,7 +212,7 @@ public final class DjVuPreviewController: NSViewController {
         selection = nil
         sidebar.reset(count: 0)
         guard isViewLoaded else { return }
-        document.status = nil
+        document.viewport.status = nil
         openError = nil
         caption.stringValue = ""
         reflow()
@@ -274,6 +279,18 @@ public final class DjVuPreviewController: NSViewController {
     }
     public var measuredPageCount: Int { layout.info.count }
     public var retainedTileBytes: Int { cache.byteCount }
+    public private(set) var testRasterCommitCount = 0
+    public private(set) var testLastRasterCommit: (page: Int, tiles: Int, worker: Int32)?
+    public var testPendingRaster: (page: Int, tiles: Int, id: UUID)? {
+        guard let pending, case .raster(let page, let tiles) = pending.work, !cancellingRaster else { return nil }
+        return (page + 1, tiles.count, pending.id)
+    }
+    public func testScrollBy(_ points: CGFloat) { scrollTo(y: visible.minY + points); scrolled() }
+    public func testScrollHorizontallyBy(_ points: CGFloat) {
+        scrollTo(y: visible.minY, x: visible.minX + points)
+        scrolled()
+    }
+    public func testHoldRaster(_ page: Int) { if page > 0 { injectedPageFailure[page - 1] = .hold } }
     public func renderedWidth(_ page: Int) -> Int? {
         cache.tiles(for: page - 1).map { $0.0.pixelsWide }.max()
     }
@@ -287,6 +304,11 @@ public final class DjVuPreviewController: NSViewController {
         return runs[index].frame(in: pageFrame(page - 1), info: info)
     }
     public func testPageFrame(_ page: Int) -> CGRect { pageFrame(page - 1) }
+    public var testViewportFrame: CGRect { document.viewport.frame }
+    public var testViewportMatchesClip: Bool {
+        let rect = document.convert(scroll.contentView.bounds, from: scroll.contentView)
+        return !rect.isEmpty && document.viewport.frame == rect && document.viewport.bounds.size == rect.size
+    }
     public func testTextSelect(_ point: CGPoint, extending: Bool) { selectText(at: point, extending: extending) }
     public func testTextCopy(_ pasteboard: NSPasteboard) -> Bool { document.copySelection(to: pasteboard) }
     public var testSidebarSelection: Int { sidebar.selectedPage + 1 }
@@ -299,9 +321,9 @@ public final class DjVuPreviewController: NSViewController {
     public func testKey(_ event: NSEvent) -> Bool { handleKey(event) }
     public func injectPageFailure(_ page: Int, budget: Bool) {
         guard page > 0 else { return }
-        injectedPageFailure[page - 1] = budget
+        injectedPageFailure[page - 1] = budget ? .budget : .crash
     }
-    private var injectedPageFailure: [Int: Bool] = [:]
+    private var injectedPageFailure: [Int: DjVuDecoderClient.RasterTest] = [:]
     #endif
 
     private var viewportPageWidth: CGFloat { max(1, scroll.contentSize.width - 2 * DjVuPageLayout.margin) }
@@ -312,7 +334,7 @@ public final class DjVuPreviewController: NSViewController {
 
     private func showDocumentError(_ error: Error) {
         openError = error
-        document.status = error.localizedDescription
+        document.viewport.status = error.localizedDescription
         caption.stringValue = ""
         reflow()
     }
@@ -335,7 +357,6 @@ public final class DjVuPreviewController: NSViewController {
         document.setFrameSize(NSSize(width: width, height: height))
         let x = (width - pageWidth) / 2 + horizontalAnchor * pageWidth - scroll.contentSize.width / 2
         scrollTo(y: pageCount == 0 ? 0 : layout.offset(for: anchor, width: pageWidth), x: x)
-        document.needsDisplay = true
     }
 
     private func scrollTo(y: CGFloat, x: CGFloat? = nil) {
@@ -348,7 +369,12 @@ public final class DjVuPreviewController: NSViewController {
     }
 
     @objc private func scrolled() {
-        guard !adjusting, pageCount > 0 else { return }
+        guard !adjusting else { return }
+        let viewport = document.viewport
+        let frame = document.convert(scroll.contentView.bounds, from: scroll.contentView)
+        if viewport.frame != frame { viewport.frame = frame }
+        viewport.needsDisplay = true
+        guard pageCount > 0 else { return }
         caption.stringValue = "\(currentPage) of \(pageCount)"
         sidebar.follow(currentIndex)
         requestWork()
@@ -364,37 +390,52 @@ public final class DjVuPreviewController: NSViewController {
                                    backingScale: view.window?.backingScaleFactor ?? 1)
     }
 
-    private func requestWork() {
-        guard !snapshotOnly else { return }
-        guard let client, let file, pageCount > 0, visible.width > 1, visible.height > 1 else { return }
-        let first = layout.page(at: visible.minY, width: pageWidth)
-        let last = layout.page(at: visible.maxY, width: pageWidth)
-        let candidates = [currentIndex] + (first...last).filter { $0 != currentIndex }
-        cache.evict(outside: max(0, first - 1)...min(pageCount - 1, last + 1))
-        let textPages = Set(candidates.prefix(4))
-        textRuns = textRuns.filter { textPages.contains($0.key) }
-        if let selection, !textPages.contains(selection.page) { self.selection = nil }
-        var tasks: [Work] = []
+    private func rasterPlan(for candidates: [Int]) -> (work: [Work], visible: Set<DjVuTileKey>) {
+        var work: [Work] = []
         var targetTiles: Set<DjVuTileKey> = []
         var targetBytes = 0
         for page in candidates where failures[page] == nil {
-            if layout.info[page] == nil { tasks.append(.measure(page)); continue }
+            if layout.info[page] == nil { work.append(.measure(page)); continue }
             guard settle == nil else { continue }
             let frame = pageFrame(page)
             let viewport = visible
             let tiles = visibleTiles(page).sorted { lhs, rhs in
-                func distance(_ key: DjVuTileKey) -> CGFloat {
-                    let r = key.frame(in: frame)
-                    return hypot(r.midX - viewport.midX, r.midY - viewport.midY)
+                func distance(_ tile: DjVuTileKey) -> CGFloat {
+                    let rect = tile.frame(in: frame)
+                    return hypot(rect.midX - viewport.midX, rect.midY - viewport.midY)
                 }
                 return distance(lhs) < distance(rhs)
             }
-            for tile in tiles where targetBytes + tile.byteCount <= DjVuTileCache.budget {
+            var missing: [DjVuTileKey] = []
+            var selected = 0
+            for tile in tiles where selected < DjVuRasterBatch.maximumTiles && targetBytes + tile.byteCount <= DjVuTileCache.budget {
                 targetTiles.insert(tile)
                 targetBytes += tile.byteCount
-                if !cache.contains(tile) { tasks.append(.tile(tile)) }
+                selected += 1
+                if !cache.contains(tile) { missing.append(tile) }
             }
+            if !missing.isEmpty { work.append(.raster(page, missing)) }
         }
+        return (work, targetTiles)
+    }
+
+    private var visiblePages: ClosedRange<Int> {
+        layout.page(at: visible.minY, width: pageWidth)...layout.page(at: visible.maxY, width: pageWidth)
+    }
+
+    private var viewportCandidates: [Int] { [currentIndex] + visiblePages.filter { $0 != currentIndex } }
+
+    private func requestWork() {
+        guard !snapshotOnly else { return }
+        guard let client, let file, pageCount > 0, visible.width > 1, visible.height > 1 else { return }
+        let pages = visiblePages
+        let candidates = viewportCandidates
+        cache.evict(outside: max(0, pages.lowerBound - 1)...min(pageCount - 1, pages.upperBound + 1))
+        let textPages = Set(candidates.prefix(4))
+        textRuns = textRuns.filter { textPages.contains($0.key) }
+        if let selection, !textPages.contains(selection.page) { self.selection = nil }
+        let plan = rasterPlan(for: candidates)
+        var tasks = plan.work
         if tasks.isEmpty, settle == nil {
             for page in candidates.prefix(4) where failures[page] == nil && textRuns[page] == nil
                 && !cache.tiles(for: page).isEmpty {
@@ -415,6 +456,16 @@ public final class DjVuPreviewController: NSViewController {
             }
         }
         if let pending {
+            if case .raster(_, let tiles) = pending.work {
+                if cancellingRaster { return }
+                // Small pans can change order or add an edge tile without making
+                // the existing batch obsolete. Leave it running if still useful.
+                if tiles.contains(where: plan.visible.contains), cache.canFit(tiles, keeping: plan.visible) { return }
+                cancellingRaster = true
+                client.cancel(pending.id)
+                // Drain the raster reply before dispatching another one in this view.
+                return
+            }
             if tasks.contains(pending.work) { return }
             client.cancel(pending.id)
             self.pending = nil
@@ -438,36 +489,30 @@ public final class DjVuPreviewController: NSViewController {
                 }
             }
             pending = (id, task, token)
-        case .tile(let tile):
-            let finished: (Result<Data, Error>) -> Void = { [weak self] result in
+        case .raster(let page, let tiles):
+            let pages = [DjVuDecoderClient.PageRender(index: page, tiles: tiles.map(\.request))]
+            let finished: (Result<DjVuDecoderClient.RasterReply, Error>) -> Void = { [weak self] result in
                 Task { @MainActor in
                     guard let self, self.generation == generation, self.pending?.token == token else { return }
                     self.pending = nil
-                    switch result {
-                    case .success(let data):
-                        guard let image = djVuRGBImage(data, width: tile.width, height: tile.height) else {
-                            self.pageFailed(tile.page, DjVuDecoderClient.Failure.workerStopped)
-                            return
-                        }
-                        self.cache.insert(image, key: tile, keeping: targetTiles)
-                        self.document.setNeedsDisplay(tile.frame(in: self.pageFrame(tile.page)))
-                        self.requestWork()
-                    case .failure(let error):
-                        #if DEBUG
-                        if error as? DjVuDecoderClient.Failure != .cancelled { self.injectedPageFailure[tile.page] = nil }
-                        #endif
-                        self.pageFailed(tile.page, error)
-                    }
+                    let obsolete = self.cancellingRaster
+                    self.cancellingRaster = false
+                    // Release the reply before scheduling the next raster request.
+                    defer { Task { @MainActor [weak self] in self?.requestWork() } }
+                    guard !obsolete else { return }
+                    let live = self.rasterPlan(for: self.viewportCandidates).visible
+                    guard tiles.contains(where: live.contains) else { return }
+                    self.finishRaster(result, page: page, tiles: tiles, keeping: live)
                 }
             }
             #if DEBUG
-            if let budget = injectedPageFailure[tile.page] {
-                let id = client.testWorker(file, index: tile.page, tile: tile.request, exceedsBudget: budget, completion: finished)
+            if let fault = injectedPageFailure[page] {
+                let id = client.testRaster(file, pages: pages, fault: fault, slot: 0, completion: finished)
                 pending = (id, task, token)
                 return
             }
             #endif
-            let id = client.render(file, index: tile.page, tile: tile.request, completion: finished)
+            let id = client.render(file, pages: pages, completion: finished)
             pending = (id, task, token)
         case .text(let page):
             let id = client.text(file, index: page) { [weak self] result in
@@ -506,6 +551,10 @@ public final class DjVuPreviewController: NSViewController {
                     case .success(let data):
                         self.sidebar.store(page, image: djVuRGBImage(data, width: tile.width, height: tile.height))
                     case .failure(let error) where error as? DjVuDecoderClient.Failure == .cancelled: break
+                    case .failure(let error) where error as? DjVuDecoderClient.Failure == .overBudget:
+                        self.sidebar.store(page, image: nil)
+                        self.pageFailed(page, error)
+                        return
                     case .failure: self.sidebar.store(page, image: nil)
                     }
                     self.requestWork()
@@ -515,7 +564,41 @@ public final class DjVuPreviewController: NSViewController {
         }
     }
 
-    private func pageFailed(_ page: Int, _ error: Error) {
+    private func finishRaster(_ result: Result<DjVuDecoderClient.RasterReply, Error>, page: Int,
+                              tiles: [DjVuTileKey], keeping live: Set<DjVuTileKey>) {
+        do {
+            let reply = try result.get()
+            if let failure = reply.pages.first?.failure ?? reply.failure { throw failure }
+            guard cache.reserve(tiles, keeping: live, fallbackPages: visiblePages) else { return }
+            defer { document.viewport.needsDisplay = true }
+            var images: [NSImage] = []
+            for (ordinal, tile) in tiles.enumerated() {
+                guard let pixels = reply.pixels(page: page, tile: ordinal),
+                      let image = djVuRGBImage(pixels, width: tile.width, height: tile.height) else {
+                    throw DjVuDecoderClient.Failure.workerStopped
+                }
+                images.append(image)
+            }
+            cache.commit(tiles, images: images)
+            // Provisional pixels are only needed until settled tiles cover the viewport.
+            // Do not draw two complete rasters in the same backing store.
+            if let target = tiles.first, visibleTiles(page).allSatisfy(cache.contains) {
+                cache.discardProvisional(for: target)
+            }
+            #if DEBUG
+            testRasterCommitCount += 1
+            testLastRasterCommit = (page + 1, tiles.count, reply.workerPID)
+            #endif
+        } catch {
+            guard error as? DjVuDecoderClient.Failure != .cancelled else { return }
+            #if DEBUG
+            injectedPageFailure[page] = nil
+            #endif
+            pageFailed(page, error, schedule: false)
+        }
+    }
+
+    private func pageFailed(_ page: Int, _ error: Error, schedule: Bool = true) {
         let failure = error as? DjVuDecoderClient.Failure
         guard failure != .cancelled else {
             // A session replacement is filtered by its token; cancellation
@@ -528,16 +611,15 @@ public final class DjVuPreviewController: NSViewController {
         default: failures[page] = "Couldn't render this page."
         }
         cache.remove(page: page)
-        document.setNeedsDisplay(pageFrame(page))
-        requestWork()
+        if pageFrame(page).intersects(visible) { document.viewport.needsDisplay = true }
+        if schedule { requestWork() }
     }
 
     private func selectText(at point: CGPoint, extending: Bool) {
         guard pageCount > 0 else { return }
         let previous = selection
         defer {
-            if let previous { document.setNeedsDisplay(pageFrame(previous.page)) }
-            if let selection { document.setNeedsDisplay(pageFrame(selection.page)) }
+            if previous != nil || selection != nil { document.viewport.needsDisplay = true }
         }
         if !extending { selection = nil }
         if extending && previous == nil { return }
@@ -605,8 +687,7 @@ public final class DjVuPreviewController: NSViewController {
 @MainActor
 private final class DjVuCanvas: NSView {
     override var isFlipped: Bool { true }
-    var status: String? { didSet { needsDisplay = true } }
-    var paint: ((NSRect) -> Void)?
+    let viewport = DjVuViewport(frame: .zero)
     var handleKey: ((NSEvent) -> Bool)?
     var magnifier: ((CGFloat) -> Void)?
     var backingChanged: (() -> Void)?
@@ -638,13 +719,35 @@ private final class DjVuCanvas: NSView {
     }
     override func magnify(with event: NSEvent) { magnifier?(event.magnification) }
     override func viewDidChangeBackingProperties() { backingChanged?() }
+}
+
+/// Paint in viewport-local coordinates, not the tall scroll document's backing layer.
+/// Invalidating the whole bounded surface replaces its previously recorded tiles.
+@MainActor
+private final class DjVuViewport: NSView {
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { true }
+    var status: String? { didSet { needsDisplay = true } }
+    var paint: ((NSRect) -> Void)?
+
+    // The scroll document still owns selection, keyboard and gesture handling.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
+        NSColor.windowBackgroundColor.setFill()
+        dirtyRect.fill()
         if let status {
             (status as NSString).draw(in: bounds.insetBy(dx: 20, dy: 20), withAttributes: [
                 .font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor.labelColor,
             ])
-        } else { paint?(dirtyRect) }
+            return
+        }
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        let origin = frame.origin
+        context.saveGState()
+        context.translateBy(x: -origin.x, y: -origin.y)
+        paint?(dirtyRect.offsetBy(dx: origin.x, dy: origin.y))
+        context.restoreGState()
     }
 
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }

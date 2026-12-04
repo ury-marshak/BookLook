@@ -278,10 +278,153 @@ by the user; the imported fallback remains implemented but unverified.
 macOS 15 runtime is also unverified. Manual Finder test files are
 `build/finder-djvu/Sample-book.djv` and `build/finder-djvu/Page-budget.djvu`.
 
-**Performance follow-up:** Use one disposable worker per visible page render
-instead of launching one per tile. Measure time to the first visible tile and
-to a fully rendered viewport, and verify that batching preserves the memory
-budget, cancellation, and page-local failure recovery.
+**Page-batching follow-up — verification in progress:** Interactive raster now
+uses one disposable worker and one decode for the missing visible tiles of a
+page. The bounded protocol accepts several page jobs; production sends one.
+A signed three-page fixture verified ordered outcomes, rotated pixels, and
+recovery after a worker stops on the middle page.
+
+In three signed offscreen runs per build at 800 × 560 points, 2× backing:
+
+| Scenario | First pixels, per-tile → batched | Full viewport, per-tile → batched | Raster starts / page decodes |
+| --- | --- | --- | --- |
+| Cold page 1 | 136–150 → 264–284 ms | 1,055–1,226 → 271–290 ms | 9 → 1 |
+| Far jump to 543 | 68–87 → 42–57 ms | 440–644 → 47–67 ms | 9 → 1 |
+| Settled zoom on 543 | 169–190 → 141–164 ms | 708–807 → 152–173 ms | 12 → 1 |
+
+Peak UI physical footprint was 85.9 → 83.3 MiB; supervisor physical
+footprint 8.5 → 18.8 MiB; sampled worker resident size 15.2 → 15.5 MiB.
+The cold first pixels arrive later because each page group is published
+together. These are harness draw times, not Finder presentation timings.
+Raw samples: `build/batch-baseline/capture/results.tsv` and
+`build/djvu-viewport/performance/results.tsv`.
+
+**Initial traversal regression:** Both passes of 544 pages and the cold jump
+to page 1,800 of a 927 MiB fixture completed. However, three batched traversal
+runs peaked at 442–489 MiB UI footprint, against the 100 MiB target and
+the prior verified traversal at 94.3 MiB. App-managed raster storage peaked
+at 11.3 MiB. One traced run reaped all 2,681 workers, with 1,088 raster page
+starts; supervisor peak was 14.7 MiB and sampled worker RSS 15.3 MiB, well
+below 512 MiB. Explicit autorelease pooling and direct Core Graphics
+drawing did not resolve the traversal spike.
+
+A memory graph on macOS 26.5.2 traced a tile-sized `CFData` allocation
+from `DjVuPreviewController.finishRaster` through `CGDataProvider`,
+`CGImage`, and `CGDisplayList` to the `DjVuCanvas` AppKit backing layer.
+One backing store accounted for about 161 MiB of reachable allocations;
+the graph counted about 202 MiB of `CFData` byte storage overall, versus
+at most 11.3 MiB of active tiles recorded by the reader. Two controls
+skipped only the canvas tile draw call, leaving decoding, cache commits,
+and traversal intact. Both completed under budget, at 85.0 and 94.9 MiB
+UI footprint. One overlapping-build control stopped on a render error
+and was replaced by an isolated signed bundle run. The diagnostic switch
+was removed. This identifies retained drawing commands in the offscreen
+harness, not a proven Finder leak.
+
+Logs: `build/djvu-batch-final/traversal.log` and
+`build/djvu-batch-final/memory-trace/` (see `stacks/pixel-roots.txt`,
+`stacks/pixel-allocation.txt`, `stacks/reference-tree.txt`,
+`no-tile-draw/app.log`, and `no-tile-draw-isolated/app.log`).
+
+**Viewport fix:** The full-height canvas now handles scroll geometry and
+input only. A child view aligned with the visible clip paints all current
+pixels in viewport-local coordinates. With drawing enabled, both complete
+traversal runs peaked at 85.8–86.5 MiB. The final run reaped all 2,695 workers
+(1,088 raster page starts) and peaked at 14.7 MiB supervisor physical
+footprint, 14.8 MiB sampled worker RSS, and 11.3 MiB retained tiles. Bounds,
+far jump, resize, horizontal pan, rotated pixels, sidebar and Copy were
+verified. See `build/djvu-viewport/traversal-final.log` and
+`build/djvu-viewport/traversal-processes.log`.
+
+**Retina resize and zoom measurements:** The 1,440 × 900 point 2× resize/rapid-zoom
+check still exceeded 100 MiB. The original per-tile build reached
+153–165 MiB, the batched full-height canvas reached 86–120 MiB, and the
+new viewport with the horizontal pan check reached 119–128 MiB while
+retaining only 5.6 MiB of tiles. Disabling AppKit scroll copying did not
+resolve it and was reverted. See `build/batch-high-baseline/`,
+`build/djvu-batch-final/high-density-*.log`, and
+`build/djvu-viewport/final-high-density-*.log`. The production app is
+unchanged; the Finder check below used a separate signed probe.
+
+The isolated Retina trace reproduces the spike with resize alone
+(118.5–132.3 MiB). Rapid zoom at the original 800 × 560 point size stays
+at 79.3–88.2 MiB; full resize and zoom with tile drawing skipped stays
+at 75.0–78.9 MiB with the same 5.6 MiB of settled tiles. The resize and
+zoom calls themselves did not raise the high-water mark. One capture
+crossed 108 MiB on the first redraw, roughly 5 ms after issuing zoom
+and before the settled raster reply.
+
+At 109.0 MiB process footprint, `vmmap` showed 80.6 MiB in four Core
+Animation drawables: three old 1600 × 1120 surfaces at 13.7 MiB resident
+each, and one new 2880 × 1824 surface at 39.6 MiB resident. These were
+`RGhA` (64-bit half-float RGBA); the same overlap appeared in the
+resize-only run. The heap graph reported only 6.8 MiB of CFData byte
+storage. A different run captured after settling showed the old
+surfaces nonresident and only 39.6 MiB of drawable memory. These are
+offscreen AppKit results on macOS 26.5.2, not proof that Finder uses the
+same compositor configuration. A disk tile cache would not address
+the overlapping drawables.
+
+Trace: `build/djvu-retina-trace/runs/` (`repeat-*` for checkpoints,
+`threshold-108/` and `resize-peak/` for live surface captures,
+`settled-after-pan/` for the settled comparison). Instrumentation lives
+only in the ignored diagnostic build; the installed app is unchanged.
+
+**Finder probe:** The same reader ran in a separately registered extension
+for `.booklook-djvu-probe` only. In the manual Finder session, preview
+process 58901 rendered page 1, resized between 289 × 380 and 1,535 × 974
+points at 2×, then zoomed at a fixed 1,013 × 997 points. After the user
+closed the panel, that same process reported a lifetime peak physical
+footprint of 473,154,472 B (451.2 MiB) and a current footprint of
+60,588,944 B (57.8 MiB). The peak was in the preview, not the decoder;
+the panel did not terminate during the test. The live recorder expired
+before the run, so this does not isolate startup, resize, or zoom or
+establish that drawables account for the Finder peak. Capture a live
+trace in Finder before attributing it to the offscreen AppKit mechanism.
+See `build/finder-retina-probe/finder-persisted.log` and
+`build/finder-retina-probe/post-finder/footprint.tsv`.
+
+The repeat captured 9,968 live samples in the same preview process. It
+rose from 57.5 MiB before opening to 446.0 MiB sampled during a resize
+on page 1 (1,544 × 996 points at 2×, no zoom yet). Resize also reached
+409.5 MiB around bilevel page 9 and 428.9 MiB around page 14, which has
+color layers. Zoom at fixed size also spiked (up to 323.0 MiB). Sampled
+worker RSS peaked at 14.5 MiB and supervisor lifetime physical footprint
+at 29.7 MiB. The preview remained alive and returned to 51.0–60.1 MiB
+after close. The earlier 451.2 MiB lifetime peak did not change.
+
+A live `vmmap` capture during resizing showed a 299.4 MiB preview
+footprint, including 130.8 MiB of dirty `RGhA` IOSurfaces (three Core
+Animation drawables: two 2,912 × 1,984 and one 2,816 × 1,984) and
+119.6 MiB of dirty `owned unmapped (graphics)`. The malloc zones held
+21.2 MiB of live allocations. This confirms a graphics-backed spike
+in Finder itself; the capture is separate from the 446.0 MiB sample.
+Logs: `build/finder-retina-probe/finder.YvX66sU8/` (`footprint.tsv`,
+`events.log`, and `vmmap-58901-1796407700585.txt`).
+
+**Decision:** Defer further resize/zoom memory optimization. The external
+research did not establish a published fixed limit for macOS Quick Look
+preview extensions. The Finder probe survived the measured spikes on this
+Mac and released memory after closing; this does not establish behavior on
+other macOS builds or under pressure. Keep 100 MiB as a development target
+for routine preview use, not a hard cutoff for live resizing. The separate
+512 MiB decoder-worker budget is unchanged. Revisit if Finder starts
+terminating previews or memory remains elevated after the view settles.
+
+**Installed batch build:** All 40 XCTest cases passed and a clean signed
+build was installed in `~/Applications`. PlugInKit selected the installed
+preview and found no BookLook file-thumbnail provider. `qlmanage` reached
+the installed extension’s nested XPC supervisor: the `.djv` sample
+rendered, and the `.djvu` budget fixture crossed the 512 MiB worker
+threshold at 538,050,560 B sampled RSS. The supervisor killed and reaped
+that worker and a new worker rendered page 2 in the same session. The
+threshold was reached about 4.9 seconds after the worker started page 1
+in this command-line run. See
+`build/batch-closeout/{test-retry,extension-sample-final,extension}.log`.
+
+Separately, the user confirmed both Finder fixtures worked. The budget
+fixture recovered, but there was a noticeable wait before **Page too big**
+appeared; no Finder timing was measured.
 
 A valid 4,200 × 4,200 JPEG layer, however, reached 104.5 MiB peak process footprint
 for a 240 × 320 output. The decoder builds a full RGB stream and then a full pixmap,

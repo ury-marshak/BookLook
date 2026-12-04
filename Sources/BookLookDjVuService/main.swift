@@ -12,13 +12,13 @@ private final class Owner {
 private final class Job {
     let owner: Owner
     let id: UUID
-    let request: DjVuRequest
+    let request: WorkerProcess.Request
     let file: FileHandle
     let reply: DjVuServiceReply
     // Only accessed while the supervisor lock is held.
     var cancelled = false
 
-    init(_ owner: Owner, _ id: UUID, _ request: DjVuRequest, _ file: FileHandle, _ reply: @escaping DjVuServiceReply) {
+    init(_ owner: Owner, _ id: UUID, _ request: WorkerProcess.Request, _ file: FileHandle, _ reply: @escaping DjVuServiceReply) {
         self.owner = owner
         self.id = id
         self.request = request
@@ -37,7 +37,7 @@ private final class Endpoint: NSObject, DjVuServiceProtocol {
     }
 
     func decode(_ file: FileHandle, id: UUID, request: Data, reply: @escaping DjVuServiceReply) {
-        guard let request = DjVuRequest(data: request) else {
+        guard let request = WorkerProcess.Request(data: request) else {
             reply(DjVuReplyStatus.invalidRequest.rawValue, Data(), 0)
             return
         }
@@ -112,7 +112,7 @@ private final class Supervisor: NSObject, NSXPCListenerDelegate {
             if let active { queue.async { self.run(active) } }
             return job.cancelled
         }
-        if job.request.kind == .tile, let sample = WorkerMemory.sample(getpid()) {
+        if job.request.isRaster, let sample = WorkerMemory.sample(getpid()) {
             memoryLog.info("supervisor peak \(sample.metric.rawValue, privacy: .public)=\(sample.peak) B")
         }
         if cancelled {

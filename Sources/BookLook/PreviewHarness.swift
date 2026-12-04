@@ -62,9 +62,30 @@ enum PreviewHarness {
     static func run(_ arguments: [String]) -> Int32 {
         do {
             #if DEBUG
+            if arguments.count == 2, arguments[0] == "--djvu-batch-performance" {
+                let input = URL(fileURLWithPath: arguments[1])
+                try runOffscreen(controller: DjVuPreviewController(), open: { _ in }, stop: { $0.stop() },
+                                 timeoutSeconds: 60) { reader in
+                    try await DjVuBatchPerformance.run(reader, input: input)
+                }
+            }
             if arguments.count == 2, arguments[0] == "--djvu-worker-check" {
                 try DjVuWorkerCheck.run(URL(fileURLWithPath: arguments[1]))
                 return EXIT_SUCCESS
+            }
+            if arguments.count == 3, arguments[0] == "--djvu-batch-worker-check" {
+                try DjVuWorkerCheck.batch(URL(fileURLWithPath: arguments[1]),
+                                          indirect: URL(fileURLWithPath: arguments[2]))
+                return EXIT_SUCCESS
+            }
+            if arguments.count == 3, ["--djvu-batch-reader-check", "--djvu-batch-high-density-check"].contains(arguments[0]) {
+                let input = URL(fileURLWithPath: arguments[1])
+                let replacement = URL(fileURLWithPath: arguments[2])
+                try runOffscreen(controller: DjVuPreviewController(), open: { _ in }, stop: { $0.stop() },
+                                 timeoutSeconds: 60) { reader in
+                    try await DjVuReaderCheck.batches(reader, input: input, replacement: replacement,
+                                                      highDensity: arguments[0] == "--djvu-batch-high-density-check")
+                }
             }
             if arguments.count == 3, arguments[0] == "--djvu-worker-lifecycle-check" {
                 try DjVuWorkerCheck.lifecycle(URL(fileURLWithPath: arguments[1]),

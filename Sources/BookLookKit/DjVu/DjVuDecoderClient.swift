@@ -31,6 +31,46 @@ public final class DjVuDecoderClient {
         }
     }
 
+    public struct PageRender {
+        public let index: Int
+        public let tiles: [Tile]
+
+        public init(index: Int, tiles: [Tile]) {
+            self.index = index
+            self.tiles = tiles
+        }
+
+        fileprivate var job: DjVuRasterBatch.Page? {
+            guard let first = tiles.first, tiles.count <= DjVuRasterBatch.maximumTiles,
+                  tiles.allSatisfy({ $0.pageWidth == first.pageWidth && $0.pageHeight == first.pageHeight })
+            else { return nil }
+            return .init(index: index, width: first.pageWidth, height: first.pageHeight, tiles: tiles.map {
+                .init(x: $0.x, y: $0.y, width: $0.width, height: $0.height)
+            })
+        }
+    }
+
+    public struct RasterReply {
+        public struct Page {
+            public let index: Int
+            public let failure: Failure?
+            fileprivate let tiles: [Range<Int>]
+            public var tileCount: Int { tiles.count }
+        }
+
+        public let pages: [Page]
+        public let workerPID: Int32
+        /// A process-level failure can coexist with otherwise usable page outcomes.
+        public let failure: Failure?
+        fileprivate let data: Data
+
+        public func pixels(page index: Int, tile ordinal: Int) -> Data? {
+            guard let page = pages.first(where: { $0.index == index }), page.tiles.indices.contains(ordinal) else { return nil }
+            let range = page.tiles[ordinal]
+            return data[(data.startIndex + range.lowerBound)..<(data.startIndex + range.upperBound)]
+        }
+    }
+
     public enum Failure: LocalizedError {
         case unreadable, unavailable, timeout, cancelled, invalidRequest, workerStopped, overBudget
 
@@ -70,7 +110,29 @@ public final class DjVuDecoderClient {
     private final class SessionState {
         private let lock = NSLock()
         private var closed = false
-        var isClosed: Bool { lock.withLock { closed } }
+        private var requests: [UUID: Bool] = [:]
+
+        func begin(_ id: UUID) -> Bool {
+            lock.withLock {
+                guard !closed else { return false }
+                requests[id] = false
+                return true
+            }
+        }
+
+        func cancel(_ id: UUID) -> Bool {
+            lock.withLock {
+                guard requests[id] == false else { return false }
+                requests[id] = true
+                return true
+            }
+        }
+
+        // Atomically select one completion and decide whether cancellation won.
+        func finish(_ id: UUID) -> Bool? {
+            lock.withLock { requests.removeValue(forKey: id).map { $0 || closed } }
+        }
+
         func close() { lock.withLock { closed = true } }
     }
     private let state = SessionState()
@@ -85,13 +147,14 @@ public final class DjVuDecoderClient {
     }
 
     public func cancel(_ id: UUID) {
+        guard state.cancel(id) else { return }
         let service = connection.remoteObjectProxyWithErrorHandler { _ in } as? DjVuServiceProtocol
         service?.cancel(id)
     }
 
     @discardableResult
     public func pageCount(_ file: FileHandle, completion: @escaping (Result<PageCount, Error>) -> Void) -> UUID {
-        let request = DjVuRequest(kind: .count, page: 0, geometry: [0, 0, 0, 0, 0, 0])
+        let request = DjVuRequest(kind: .count, page: 0)
         return send(request, file: file, completion: completion) { data, pid in
             let count = data.withUnsafeBytes { Int32(littleEndian: $0.loadUnaligned(as: Int32.self)) }
             guard count > 0 else { throw Failure.workerStopped }
@@ -102,7 +165,7 @@ public final class DjVuDecoderClient {
     @discardableResult
     public func pageInfo(_ file: FileHandle, index: Int,
                          completion: @escaping (Result<PageInfo, Error>) -> Void) -> UUID {
-        let request = DjVuRequest(kind: .pageInfo, page: index, geometry: [0, 0, 0, 0, 0, 0])
+        let request = DjVuRequest(kind: .pageInfo, page: index)
         return send(request, file: file, completion: completion) { data, _ in
             let words = data.withUnsafeBytes { raw in
                 (0..<4).map { Int(Int32(littleEndian: raw.loadUnaligned(fromByteOffset: $0 * 4, as: Int32.self))) }
@@ -114,62 +177,115 @@ public final class DjVuDecoderClient {
 
     @discardableResult
     func text(_ file: FileHandle, index: Int, completion: @escaping (Result<[DjVuTextRun], Error>) -> Void) -> UUID {
-        let request = DjVuRequest(kind: .text, page: index, geometry: [0, 0, 0, 0, 0, 0])
+        let request = DjVuRequest(kind: .text, page: index)
         return send(request, file: file, completion: completion) { data, _ in try DjVuTextRun.decode(data) }
     }
 
-    /// Top-left, packed RGB. The caller owns the returned tile and its eviction.
+    /// Top-left, packed RGB. The reply contains only completed page outcomes.
+    @discardableResult
+    public func render(_ file: FileHandle, pages: [PageRender],
+                       completion: @escaping (Result<RasterReply, Error>) -> Void) -> UUID {
+        render(file, pages: pages, fault: nil, slot: 0, completion: completion)
+    }
+
     @discardableResult
     public func render(_ file: FileHandle, index: Int, tile: Tile,
                        completion: @escaping (Result<Data, Error>) -> Void) -> UUID {
-        let request = DjVuRequest(kind: .tile, page: index,
-                                  geometry: [tile.pageWidth, tile.pageHeight, tile.x, tile.y, tile.width, tile.height])
-        return send(request, file: file, completion: completion) { data, _ in data }
+        render(file, pages: [.init(index: index, tiles: [tile])]) { result in
+            completion(result.flatMap { reply in Result { try Self.singleTile(reply, index: index) } })
+        }
+    }
+
+    private static func singleTile(_ reply: RasterReply, index: Int) throws -> Data {
+        if let error = reply.pages.first?.failure ?? reply.failure { throw error }
+        guard let pixels = reply.pixels(page: index, tile: 0) else { throw Failure.workerStopped }
+        return pixels
     }
 
     #if DEBUG
+    public enum RasterTest { case budget, crash, timeout, hold }
+
+    @discardableResult
+    public func testRaster(_ file: FileHandle, pages: [PageRender], fault: RasterTest, slot: Int,
+                           completion: @escaping (Result<RasterReply, Error>) -> Void) -> UUID {
+        let mode: DjVuRasterBatch.Test
+        switch fault {
+        case .budget: mode = .lowBudget
+        case .crash: mode = .unexpectedExit
+        case .timeout: mode = .timeout
+        case .hold: mode = .hold
+        }
+        return render(file, pages: pages, fault: mode, slot: slot, completion: completion)
+    }
+
     @discardableResult
     public func testWorker(_ file: FileHandle, index: Int = 0, tile: Tile, exceedsBudget: Bool,
                            completion: @escaping (Result<Data, Error>) -> Void) -> UUID {
-        var request = DjVuRequest(kind: .tile, page: index,
-                                  geometry: [tile.pageWidth, tile.pageHeight, tile.x, tile.y, tile.width, tile.height])
-        request?.test = exceedsBudget ? .lowBudget : .unexpectedExit
-        return send(request, file: file, completion: completion) { data, _ in data }
+        testRaster(file, pages: [.init(index: index, tiles: [tile])], fault: exceedsBudget ? .budget : .crash, slot: 0) { result in
+            completion(result.flatMap { reply in Result { try Self.singleTile(reply, index: index) } })
+        }
     }
     #endif
+
+    private func render(_ file: FileHandle, pages: [PageRender], fault: DjVuRasterBatch.Test?, slot: Int,
+                        completion: @escaping (Result<RasterReply, Error>) -> Void) -> UUID {
+        let jobs = pages.count <= DjVuRasterBatch.maximumPages ? pages.compactMap(\.job) : []
+        let batch = jobs.count == pages.count ? DjVuRasterBatch(pages: jobs, debugFault: fault, debugPageSlot: slot) : nil
+        return send(batch?.data, file: file, completion: completion) { status, data, pid in
+            guard let batch, pid > 0, !data.isEmpty else { throw Failure(status) }
+            guard status == .ok || status == .workerStopped || status == .timeout || status == .overBudget else {
+                throw Failure(status)
+            }
+            var parser = RasterFrames(batch: batch)
+            guard parser.consume(data, supervisorReply: true), parser.completedBytes == data.count,
+                  status != .ok || parser.outcomes.count == batch.pages.count,
+                  parser.outcomes.allSatisfy({ outcome in
+                      switch outcome.status {
+                      case .overBudget, .workerStopped: return outcome.status == status
+                      default: return true
+                      }
+                  }), status != .overBudget || parser.outcomes.last?.status == .overBudget
+            else { throw Failure.workerStopped }
+            return RasterReply(pages: parser.outcomes.map {
+                .init(index: $0.page, failure: $0.status == .ok ? nil : Failure($0.status), tiles: $0.tiles)
+            }, workerPID: pid, failure: status == .ok ? nil : Failure(status), data: data)
+        }
+    }
 
     private func send<Value>(_ request: DjVuRequest?, file: FileHandle,
                              completion: @escaping (Result<Value, Error>) -> Void,
                              parse: @escaping (Data, Int32) throws -> Value) -> UUID {
-        let id = UUID()
-        guard !state.isClosed else {
-            completion(.failure(Failure.cancelled))
-            return id
+        send(request?.data, file: file, completion: completion) { status, data, pid in
+            guard status == .ok else { throw Failure(status) }
+            guard request?.acceptsResponse(bytes: data.count) == true, pid > 0 else { throw Failure.workerStopped }
+            return try parse(data, pid)
         }
+    }
+
+    private func send<Value>(_ request: Data?, file: FileHandle,
+                             completion: @escaping (Result<Value, Error>) -> Void,
+                             parse: @escaping (DjVuReplyStatus?, Data, Int32) throws -> Value) -> UUID {
+        let id = UUID()
         guard let request else {
             completion(.failure(Failure.invalidRequest))
             return id
         }
-        guard let service = connection.remoteObjectProxyWithErrorHandler({ completion(.failure($0)) })
-            as? DjVuServiceProtocol else {
-            completion(.failure(Failure.workerStopped))
+        let state = self.state
+        guard state.begin(id) else {
+            completion(.failure(Failure.cancelled))
             return id
         }
-        service.decode(file, id: id, request: request.data) { [state] code, data, pid in
-            guard !state.isClosed else {
-                completion(.failure(Failure.cancelled))
-                return
-            }
-            let status = DjVuReplyStatus(rawValue: code)
-            guard status == .ok else {
-                completion(.failure(Failure(status)))
-                return
-            }
-            guard request.acceptsResponse(bytes: data.count), pid > 0 else {
-                completion(.failure(Failure.workerStopped))
-                return
-            }
-            completion(Result { try parse(data, pid) })
+        func finish(_ result: () -> Result<Value, Error>) {
+            guard let wasCancelled = state.finish(id) else { return }
+            completion(wasCancelled ? .failure(Failure.cancelled) : result())
+        }
+        guard let service = connection.remoteObjectProxyWithErrorHandler({ error in finish { .failure(error) } })
+            as? DjVuServiceProtocol else {
+            finish { .failure(Failure.workerStopped) }
+            return id
+        }
+        service.decode(file, id: id, request: request) { code, data, pid in
+            finish { Result { try parse(DjVuReplyStatus(rawValue: code), data, pid) } }
         }
         return id
     }

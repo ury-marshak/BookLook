@@ -31,11 +31,11 @@ The implementation roadmap is in `roadmap.md`. This file describes what we're bu
 - Memory use must stay bounded regardless of file size (see the next section).
 
 ## The Quick Look environment (how it differs from a normal app)
-- **Memory:** each extension point sets its own memory limit, and the "Increased Memory
-  Limit" entitlement doesn't raise it. Apple doesn't publish the numbers for macOS.
-  Budget the extension process for roughly 100 MB in previews and much less in
-  thumbnails, where far lower limits have been reported. Exceeding the limit kills
-  the process silently and Quick Look shows a blank preview.
+- **Memory:** Apple does not document a fixed memory cap for macOS Quick Look
+  preview extensions. Aim for roughly 100 MiB in routine preview use as a
+  BookLook development target, not a system limit. Track transient Retina
+  resize and zoom peaks separately from sustained footprint. A preview process
+  can still be terminated under memory pressure.
 - **Time:** call the completion handler quickly, then keep loading in the background.
   Thumbnails are requested in bulk (a whole folder at once, many sizes), may be
   cancelled, and must be cheap.

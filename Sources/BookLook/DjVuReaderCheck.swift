@@ -159,6 +159,74 @@ enum DjVuReaderCheck {
         try png.write(to: url)
     }
 
+    static func batches(_ reader: DjVuPreviewController, input: URL, replacement: URL, highDensity: Bool) async throws {
+        reader.open(input, showsSidebar: false)
+        try await wait { reader.testPendingRaster?.page == 1 }
+        guard let cold = reader.testPendingRaster, cold.tiles > 1, reader.renderedWidth(1) == nil else {
+            throw Failure(errorDescription: "The cold batch did not start with a blank multi-tile viewport.")
+        }
+        try await wait { reader.testVisibleTilesReady(1) }
+        guard reader.testViewportMatchesClip,
+              reader.testRasterCommitCount == 1, reader.testLastRasterCommit?.tiles == cold.tiles,
+              reader.testLastRasterCommit?.worker ?? 0 > 0 else {
+            throw Failure(errorDescription: "The cold page was not published as one group.")
+        }
+        let originalWidth = reader.renderedWidth(1)
+        reader.testHoldRaster(1)
+        reader.testZoom(2)
+        try await wait { reader.testPendingRaster?.page == 1 }
+        let held = reader.testPendingRaster?.id
+        reader.testScrollBy(8)
+        guard reader.testPendingRaster?.id == held, reader.renderedWidth(1) == originalWidth,
+              reader.testRasterCommitCount == 1 else {
+            throw Failure(errorDescription: "Small pan restarted a useful batch or dropped provisional imagery.")
+        }
+        reader.jump(to: 543)
+        try await wait { reader.testVisibleTilesReady(543) }
+        guard reader.testViewportMatchesClip, reader.pageFailure(1) == nil, reader.testLastRasterCommit?.page == 543 else {
+            throw Failure(errorDescription: "An obsolete held batch blocked the far jump or marked the old page failed.")
+        }
+        reader.testHoldRaster(2)
+        reader.jump(to: 2)
+        try await wait { reader.testPendingRaster?.page == 2 }
+        reader.stop()
+        guard reader.pageCount == 0, reader.testPendingRaster == nil, reader.retainedTileBytes == 0 else {
+            throw Failure(errorDescription: "Closing during a batch did not clear the reader.")
+        }
+        reader.open(replacement, showsSidebar: false)
+        try await wait { reader.pageCount != 544 && reader.testVisibleTilesReady(1) }
+        guard reader.testViewportMatchesClip, reader.currentPage == 1,
+              reader.testLastRasterCommit?.page == 1, reader.pageFailure(2) == nil else {
+            throw Failure(errorDescription: "A cancelled document allowed an old commit or error into its replacement.")
+        }
+        print("PASS: one cold group, useful pan, provisional zoom, held batch cancellation, and replacement")
+        guard highDensity else { return }
+        reader.open(input, showsSidebar: false)
+        try await wait { reader.testVisibleTilesReady(1) }
+        guard let window = reader.view.window, window.backingScaleFactor == 2 else {
+            throw Failure(errorDescription: "The high-density test requires a 2× layout window.")
+        }
+        window.setContentSize(NSSize(width: 1440, height: 900))
+        window.contentView?.layoutSubtreeIfNeeded()
+        reader.testZoom(1.8)
+        reader.testZoom(2.4)
+        reader.testZoom(2)
+        try await wait { reader.testVisibleTilesReady(1) }
+        let viewport = reader.testViewportFrame
+        guard reader.currentPage == 1, reader.retainedTileBytes <= 16 * 1024 * 1024,
+              reader.testLastRasterCommit?.tiles ?? 0 > 1,
+              reader.testViewportMatchesClip, viewport.height <= 900, viewport.width <= 1440,
+              viewport.width < reader.testPageFrame(1).width else {
+            throw Failure(errorDescription: "High-density viewport lost its anchor, batch commit, or backing bounds.")
+        }
+        reader.testScrollHorizontallyBy(32)
+        guard reader.testViewportMatchesClip, reader.testViewportFrame.minX > viewport.minX else {
+            throw Failure(errorDescription: "The viewport did not follow a horizontal pan at zoom.")
+        }
+        try await wait { reader.testVisibleTilesReady(1) }
+        print("PASS: 1440×900 viewport at \(window.backingScaleFactor)× after rapid zoom; retained=\(reader.retainedTileBytes) B")
+    }
+
     static func traversal(_ reader: DjVuPreviewController, large: URL) async throws {
         try await wait { reader.pageCount == 544 }
         var tilePeak = 0
@@ -166,7 +234,10 @@ enum DjVuReaderCheck {
             for (step, page) in pages.enumerated() {
                 reader.jump(to: page)
                 try await wait { reader.renderedWidth(page) != nil || reader.pageFailure(page) != nil }
-                guard reader.currentPage == page, reader.renderedWidth(page) != nil else {
+                let viewport = reader.testViewportFrame
+                guard reader.currentPage == page, reader.renderedWidth(page) != nil,
+                      viewport.intersects(reader.testPageFrame(page)),
+                      reader.testViewportMatchesClip else {
                     throw Failure(errorDescription: "Traversal did not render page \(page): \(reader.pageFailure(page) ?? "no tile")")
                 }
                 tilePeak = max(tilePeak, reader.retainedTileBytes)
