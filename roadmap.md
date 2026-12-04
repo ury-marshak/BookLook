@@ -153,26 +153,68 @@ was what a “page” means for reflowable EPUBs, not an implementation issue.
 
 ## Phase 3: DjVu
 **File type**
-- First check what UTI the system assigns: `mdls -name kMDItemContentType samples/*.djvu`.
-  If an installed app already declares a DjVu UTI, reuse that identifier. Otherwise declare
-  one with `UTImportedTypeDeclarations` in the host app (extensions `djvu`, `djv`;
-  MIME `image/vnd.djvu`; conforms to `public.data`, `public.image`).
+- On the development Mac, UniformTypeIdentifiers resolves both `.djvu` and `.djv` to
+  DjView’s `org.djvuzone.djvulibre.djvu` (`mdls` did not return a type for the sample).
+  Reuse that identifier and import it in the host as a fallback for Macs without DjView
+  (MIME `image/vnd.djvu`; conforms to `public.data` and `public.image`).
 
 **Rendering**
-- DjVuLibre's `ddjvuapi`, built from source as a static library linked into
-  `BookLookKit` (not Homebrew dylibs). DjVuLibre is GPL-2. That's fine for personal use;
-  tell me before doing anything that assumes distribution.
-- Native virtualized page view (`NSCollectionView` or a custom tiled scroll view): lay
-  out all pages from their sizes, render visible pages ± a buffer at the current zoom on a
-  background queue, cache with an LRU bound, re-render sharper after zooming. Decode only
-  what's visible: DjVu decoding happens in our process and counts against the memory limit.
+- DjVuLibre's `ddjvuapi`, built from source as a static library linked into a
+  sandboxed decoder worker (not Homebrew dylibs). The preview hands the selected
+  file descriptor to a bundled XPC supervisor that runs and reaps the worker.
+  DjVuLibre is GPL-2.0-or-later. This is for personal use; ask before doing
+  anything that assumes distribution.
+- Use a 512 MiB worker memory budget with one active worker per host, separate
+  from the 100 MiB preview-process development target. On a budget stop, show
+  **Page too big** in that page's numbered slot without moving the reader or
+  retrying automatically. Use a fresh worker when the reader moves to another
+  page. Unknown worker failures get a generic page error.
+- Native virtualized page view: lay out all pages, render visible pages ± a
+  buffer at the current zoom, bound retained tiles and thumbnails, and re-render
+  sharper after zooming.
 - Thumbnail sidebar rendered lazily the same way, at low resolution.
 - Hidden text layer, if present, overlaid for selection and copy.
 - Indirect (multi-file) documents reference sibling files the sandbox won't allow
   reading: show what's available and a clear message for the rest.
 
-**Thumbnail:** render the first page at the requested size, within the thumbnail memory budget.
+**Preview only:** BookLook opens DjVu with Space in Finder. The sidebar thumbnails
+are part of the preview; do not bundle or register a Finder file-thumbnail provider.
 
-**Done when:** every DjVu sample is browsable end to end, including a 500+ page one.
-Thumbnail-sidebar jumps work. Zoom re-renders sharply. Memory stays bounded. Text
-selection works on samples with a text layer. Finder shows first-page thumbnails.
+**Done when:** every bundled DjVu sample is browsable end to end, including a 500+
+page book. Thumbnails within the preview jump to the numbered document pages, zoom
+re-renders sharply, memory stays bounded, and selection and copy work where a text
+layer exists. Indirect documents explain any pages unavailable to the sandbox.
+An over-budget page shows **Page too big** and another page renders in the same
+preview. Finder opens `.djvu` and `.djv` through the preview extension.
+
+**Apply checkpoint:** OpenSpec task 1.1 is complete. `BookLookKit` builds for
+arm64/macOS 14 with static DjVuLibre and libjpeg-turbo. The decoder is not wired
+into the EPUB-only UI or Finder extension yet.
+
+Task 1.2 is still open. The descriptor prototype reached page 1,801 in a 927 MiB
+test bundle with 11,044 bytes of input reads; a readable indirect index reported
+both pages unavailable without opening either sibling. Standalone and bundled
+DjVu pages, internal shared dictionaries, and a small JPEG layer rendered.
+A valid 4,200 × 4,200 JPEG layer, however, reached 104.5 MiB peak process footprint
+for a 240 × 320 output. The decoder builds a full RGB stream and then a full pixmap,
+so output tiling alone cannot enforce the 100 MiB development budget. See the
+[decoder probe](Vendor/DjVuCodec/README.md#reproduce-the-decoder-memory-check).
+
+**Decoder isolation trial:** A temporary test-only probe used a separate file
+suffix and left the installed BookLook unchanged. The probe and its registration
+were removed after the trial. On macOS 26.5.2, `qlmanage` loaded its ad-hoc-signed
+preview extension, which passed the selected
+file descriptor to its nested XPC supervisor. The supervisor killed and reaped the
+decoder worker after a full frame; a fresh worker rendered page 2 and the same preview
+session set the new image. The sandboxed host smoke test and the manual Finder
+Space-bar test also passed. A follow-up `qlmanage` trial held touched allocations
+of 256 MiB and 1 GiB in workers for two seconds (259 MiB and 1,027 MiB measured
+footprint); both survived until the deliberate kill, and their preview sessions
+recovered. In separate manual Finder observation runs, the 1 GiB and 2 GiB
+workers held about 1,027 MiB and 2,052 MiB of physical footprint for eight
+seconds, exited normally without a supervisor signal, and the same preview
+and supervisor processes rendered page 2 with fresh workers. No OOM kill
+was observed. This does not establish behavior under OS memory pressure,
+production memory bounds, or macOS 14 runtime compatibility. The production
+design above is approved for Phase 3; the descriptor gate (task 1.2) and
+production worker tasks remain open.

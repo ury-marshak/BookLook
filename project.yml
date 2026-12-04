@@ -19,6 +19,8 @@ packages:
   ZIPFoundation:
     url: https://github.com/weichsel/ZIPFoundation.git
     exactVersion: 0.9.21
+  DjVuCodec:
+    path: Vendor/DjVuCodec
 
 targetTemplates:
   QuickLookExtension:
@@ -59,6 +61,8 @@ targets:
     sources: [Sources/BookLookKit]
     dependencies:
       - package: ZIPFoundation
+      - package: DjVuCodec
+        product: CDjVuCodec
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: local.booklook.kit
