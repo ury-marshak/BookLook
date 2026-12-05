@@ -950,9 +950,22 @@ final class EPUBReaderTests: XCTestCase {
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host
-        adapter.view.frame = host.bounds
-        host.addSubview(adapter.view)
+        // Supply explicit host dimensions, as a remote preview host would.
+        // Otherwise this local window can size itself from the controller’s hint.
+        let hostWidth = host.widthAnchor.constraint(equalToConstant: host.bounds.width)
+        let hostHeight = host.heightAnchor.constraint(equalToConstant: host.bounds.height)
+        let root = adapter.view
+        root.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(root)
+        NSLayoutConstraint.activate([
+            hostWidth, hostHeight,
+            root.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            root.topAnchor.constraint(equalTo: host.topAnchor),
+            root.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+        ])
         try await adapter.preparePreviewOfFile(at: book)
+        host.layoutSubtreeIfNeeded()
         let reader = try XCTUnwrap(adapter.children.first as? EPUBPreviewController)
         defer {
             reader.stop()
@@ -960,12 +973,14 @@ final class EPUBReaderTests: XCTestCase {
             window.close()
         }
 
-        // Quick Look, not the extension controller, owns the viewport size.
-        XCTAssertEqual(adapter.preferredContentSize, .zero)
+        let preference = NSSize(width: 685, height: 720)
+        XCTAssertEqual(adapter.preferredContentSize, preference)
         _ = try await reader.snapshot(page: 1)
         let webView = try XCTUnwrap(descendant(of: adapter.view, matching: { $0 as? WKWebView }))
         let sidebar = try XCTUnwrap(descendant(of: reader.view, matching: { $0 as? EPUBSidebar }))
         XCTAssertFalse(sidebar.isHidden)
+        XCTAssertEqual(preference.width - sidebar.bounds.width, 480, accuracy: 1)
+        XCTAssertLessThan(preference.width - sidebar.bounds.width, preference.height)
         _ = try await webView.evaluateJavaScript("reader.jump(16, 0.35)")
         try await eventually("a middle section is mounted") {
             let position = try await self.bounds(in: webView)
@@ -975,9 +990,15 @@ final class EPUBReaderTests: XCTestCase {
         XCTAssertEqual(original.width, 800 - sidebar.bounds.width, accuracy: 1)
         XCTAssertEqual(original.height, 560, accuracy: 1)
 
-        for size in [NSSize(width: 440, height: 390), NSSize(width: 950, height: 710)] {
-            host.setFrameSize(size)
+        for size in [NSSize(width: 440, height: 390), NSSize(width: 950, height: 710),
+                     NSSize(width: 640, height: 1003)] {
+            hostWidth.constant = size.width
+            hostHeight.constant = size.height
+            window.setContentSize(size)
             host.layoutSubtreeIfNeeded()
+            XCTAssertEqual(host.bounds.size, size)
+            XCTAssertEqual(root.bounds.size, size)
+            XCTAssertEqual(adapter.preferredContentSize, preference)
             XCTAssertEqual(reader.view.frame.size, size)
             XCTAssertEqual(webView.bounds.height, size.height, accuracy: 1, "The reading pane has no top bar")
             XCTAssertEqual(sidebar.bounds.height, size.height, accuracy: 1)

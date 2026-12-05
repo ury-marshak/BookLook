@@ -4,6 +4,13 @@ import WebKit
 /// The same reader is hosted by the view-based extension and the app harness.
 @MainActor
 public final class EPUBPreviewController: NSViewController {
+    private static let sidebarWidth: CGFloat = 205
+
+    /// A 480 × 720 point reading pane plus the sidebar, as a hint to Quick Look.
+    public static var preferredQuickLookContentSize: NSSize {
+        NSSize(width: 480 + sidebarWidth, height: 720)
+    }
+
     private let status = NSTextField(wrappingLabelWithString: "")
     private let sidebar = EPUBSidebar()
     private let content = NSView()
@@ -56,7 +63,7 @@ public final class EPUBPreviewController: NSViewController {
         body.alignment = .height
         body.distribution = .fill
         body.spacing = 0
-        sidebar.widthAnchor.constraint(equalToConstant: 205).isActive = true
+        sidebar.widthAnchor.constraint(equalToConstant: Self.sidebarWidth).isActive = true
         body.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(body)
         NSLayoutConstraint.activate([

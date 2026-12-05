@@ -3,6 +3,24 @@ import AppKit
 /// Owns a single numbered document and the native view of its current window.
 @MainActor
 public final class DjVuPreviewController: NSViewController {
+    private static let sidebarWidth: CGFloat = 126
+    private static let sidebarSpacing: CGFloat = 1
+    private static let footerHeight: CGFloat = 26
+
+    static func quickLookContentSize(firstPage info: DjVuDecoderClient.PageInfo) -> NSSize? {
+        guard info.width > 0, info.height > 0, (0...3).contains(info.rotation) else { return nil }
+        // PageInfo is already in displayed orientation. Use points, not scan DPI.
+        let width = CGFloat(info.width), height = CGFloat(info.height)
+        let pageWidth = (720 * (width / max(width, height))).rounded(.down)
+        // This reader fits to width. Raising a too-small width would crop a very
+        // tall scan; let the host choose its default rather than promise a fit.
+        guard pageWidth >= 240 else { return nil }
+        let pageHeight = max(240, (pageWidth * (height / width)).rounded(.up))
+        let padding = 2 * DjVuPageLayout.margin
+        return NSSize(width: pageWidth + padding + sidebarWidth + sidebarSpacing,
+                      height: pageHeight + padding + footerHeight)
+    }
+
     private let scroll = NSScrollView()
     private let document = DjVuCanvas()
     private let caption = NSTextField(labelWithString: "")
@@ -20,6 +38,12 @@ public final class DjVuPreviewController: NSViewController {
     private var generation = UUID()
     private var snapshotOnly = false
     private var openError: Error?
+    private var initialSizeReply: (deadline: ContinuousClock.Instant, continuation: CheckedContinuation<NSSize?, Never>)?
+    private var initialSizeTimer: Task<Void, Never>?
+    #if DEBUG
+    var testOpenCount: Int?
+    var testMeasurePage: ((Int, @escaping (Result<DjVuDecoderClient.PageInfo, Error>) -> Void) -> Void)?
+    #endif
     private enum Work: Equatable {
         case measure(Int)
         case raster(Int, [DjVuTileKey])
@@ -47,10 +71,10 @@ public final class DjVuPreviewController: NSViewController {
         stack.addArrangedSubview(footer)
         content.orientation = .horizontal
         content.alignment = .height
-        content.spacing = 1
+        content.spacing = Self.sidebarSpacing
         content.addArrangedSubview(sidebar)
         content.addArrangedSubview(scroll)
-        sidebar.widthAnchor.constraint(equalToConstant: 126).isActive = true
+        sidebar.widthAnchor.constraint(equalToConstant: Self.sidebarWidth).isActive = true
         scroll.setContentHuggingPriority(.defaultLow, for: .horizontal)
         sidebar.onBrowse = { [weak self] in if self?.adjusting == false { self?.requestWork() } }
         sidebar.onJump = { [weak self] row in self?.jump(to: row + 1) }
@@ -77,7 +101,7 @@ public final class DjVuPreviewController: NSViewController {
             footer.addSubview(control)
         }
         NSLayoutConstraint.activate([
-            footer.heightAnchor.constraint(equalToConstant: 26),
+            footer.heightAnchor.constraint(equalToConstant: Self.footerHeight),
             caption.centerXAnchor.constraint(equalTo: footer.centerXAnchor),
             caption.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
             sidebarToggle.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 8),
@@ -119,26 +143,81 @@ public final class DjVuPreviewController: NSViewController {
         self.snapshotOnly = snapshotOnly
         document.viewport.status = "Opening DjVu…"
         reflow()
-        do {
-            let file = try FileHandle(forReadingFrom: url)
-            let client = DjVuDecoderClient()
-            self.file = file
-            self.client = client
-            let generation = self.generation
-            client.pageCount(file) { [weak self] result in
-                Task { @MainActor in
-                    guard let self, self.generation == generation else { return }
-                    switch result {
-                    case .success(let response):
-                        self.document.viewport.status = nil
-                        self.layout = DjVuPageLayout(count: response.count)
-                        self.sidebar.reset(count: response.count)
-                        self.reflow()
-                    case .failure(let error): self.showDocumentError(error)
-                    }
+        let generation = self.generation
+        // A file provider may take time to open the selected file. Do not hold
+        // the main actor or the Quick Look size timer while acquiring its fd.
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = Result { try FileHandle(forReadingFrom: url) }
+            await MainActor.run { [weak self] in
+                guard let self, self.generation == generation else { return }
+                switch result {
+                case .success(let file): self.startDocument(file, generation: generation)
+                case .failure(let error): self.showDocumentError(error)
                 }
             }
-        } catch { showDocumentError(error) }
+        }
+    }
+
+    private func startDocument(_ file: FileHandle, generation: UUID) {
+        let client = DjVuDecoderClient()
+        self.file = file
+        self.client = client
+        let ready: (Result<DjVuDecoderClient.PageCount, Error>) -> Void = { [weak self] result in
+            Task { @MainActor in
+                guard let self, self.generation == generation else { return }
+                switch result {
+                case .success(let response):
+                    self.document.viewport.status = nil
+                    self.layout = DjVuPageLayout(count: response.count)
+                    self.sidebar.reset(count: response.count)
+                    self.reflow()
+                case .failure(let error): self.showDocumentError(error)
+                }
+            }
+        }
+        #if DEBUG
+        if let count = testOpenCount {
+            ready(.success(.init(count: count, workerPID: 0)))
+            return
+        }
+        #endif
+        client.pageCount(file, completion: ready)
+    }
+
+    /// Use the first layout measurement for the initial Quick Look hint, even
+    /// if the remote host has not supplied viewport bounds yet.
+    public func openForQuickLook(_ url: URL, until deadline: ContinuousClock.Instant) async -> NSSize? {
+        guard !Task.isCancelled else { return nil }
+        open(url)
+        let generation = self.generation
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled, .now < deadline else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                initialSizeReply = (deadline, continuation)
+                initialSizeTimer = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+                    guard let self, self.generation == generation else { return }
+                    self.finishInitialSize()
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == generation else { return }
+                self.finishInitialSize()
+            }
+        }
+    }
+
+    private func finishInitialSize(_ info: DjVuDecoderClient.PageInfo? = nil) {
+        guard let reply = initialSizeReply else { return }
+        initialSizeReply = nil
+        initialSizeTimer?.cancel()
+        initialSizeTimer = nil
+        let hint = ContinuousClock.now < reply.deadline ? info.flatMap(Self.quickLookContentSize(firstPage:)) : nil
+        reply.continuation.resume(returning: hint)
     }
 
     public func snapshotPageCount() async throws -> Int {
@@ -191,6 +270,7 @@ public final class DjVuPreviewController: NSViewController {
 
     public func stop() {
         generation = UUID()
+        finishInitialSize()
         client?.close()
         client = nil
         file = nil
@@ -334,6 +414,7 @@ public final class DjVuPreviewController: NSViewController {
 
     private func showDocumentError(_ error: Error) {
         openError = error
+        finishInitialSize()
         document.viewport.status = error.localizedDescription
         caption.stringValue = ""
         reflow()
@@ -425,9 +506,46 @@ public final class DjVuPreviewController: NSViewController {
 
     private var viewportCandidates: [Int] { [currentIndex] + visiblePages.filter { $0 != currentIndex } }
 
+    private func startMeasurement(_ page: Int, client: DjVuDecoderClient, file: FileHandle) {
+        let generation = self.generation
+        let token = UUID()
+        let measured: (Result<DjVuDecoderClient.PageInfo, Error>) -> Void = { [weak self] result in
+            Task { @MainActor in
+                guard let self, self.generation == generation, self.pending?.token == token else { return }
+                self.pending = nil
+                switch result {
+                case .success(let info):
+                    let anchor = self.layout.anchor(at: self.visible.minY, width: self.pageWidth)
+                    self.layout.measure(page, info)
+                    if page == 0 { self.finishInitialSize(info) }
+                    self.reflow(preserving: anchor)
+                case .failure(let error):
+                    if page == 0 { self.finishInitialSize() }
+                    self.pageFailed(page, error)
+                }
+            }
+        }
+        #if DEBUG
+        if let testMeasurePage {
+            pending = (UUID(), .measure(page), token)
+            testMeasurePage(page, measured)
+            return
+        }
+        #endif
+        let id = client.pageInfo(file, index: page, completion: measured)
+        pending = (id, .measure(page), token)
+    }
+
     private func requestWork() {
         guard !snapshotOnly else { return }
-        guard let client, let file, pageCount > 0, visible.width > 1, visible.height > 1 else { return }
+        guard let client, let file, pageCount > 0 else { return }
+        // Before Quick Look commits its initial size, measure page one as the
+        // first normal layout job; that result also serves the raster planner.
+        if initialSizeReply != nil, layout.info[0] == nil, failures[0] == nil {
+            if pending == nil { startMeasurement(0, client: client, file: file) }
+            return
+        }
+        guard visible.width > 1, visible.height > 1 else { return }
         let pages = visiblePages
         let candidates = viewportCandidates
         cache.evict(outside: max(0, pages.lowerBound - 1)...min(pageCount - 1, pages.upperBound + 1))
@@ -475,20 +593,7 @@ public final class DjVuPreviewController: NSViewController {
         let token = UUID()
         switch task {
         case .measure(let page):
-            let id = client.pageInfo(file, index: page) { [weak self] result in
-                Task { @MainActor in
-                    guard let self, self.generation == generation, self.pending?.token == token else { return }
-                    self.pending = nil
-                    switch result {
-                    case .success(let info):
-                        let anchor = self.layout.anchor(at: self.visible.minY, width: self.pageWidth)
-                        self.layout.measure(page, info)
-                        self.reflow(preserving: anchor)
-                    case .failure(let error): self.pageFailed(page, error)
-                    }
-                }
-            }
-            pending = (id, task, token)
+            startMeasurement(page, client: client, file: file)
         case .raster(let page, let tiles):
             let pages = [DjVuDecoderClient.PageRender(index: page, tiles: tiles.map(\.request))]
             let finished: (Result<DjVuDecoderClient.RasterReply, Error>) -> Void = { [weak self] result in
