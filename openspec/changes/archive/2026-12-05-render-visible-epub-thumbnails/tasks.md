@@ -1,0 +1,18 @@
+# Tasks
+
+## 1. Page targets and rendering feasibility
+
+- [x] 1.1 Add a read-only page-slice descriptor to the EPUB shell using the same live mapping as sidebar navigation. Test neighboring and distant targets, first and last pages, chapter boundaries, and target identity across unmount, remeasurement, resize, zoom and appearance. Verify querying descriptors does not change live scrolling, mounts or page estimates.
+- [x] 1.2 Prove a window-attached offscreen WebKit surface can capture a recognizable EPUB slice at the live pane’s layout dimensions in the signed harness, without moving the reader or disrupting text selection. Use pixel assertions on an illustrated or color-marked fixture (not image dimensions alone); record cold first-screen timing and BookLook and WebKit footprints with and without the renderer as a feasibility gate.
+- [x] 1.3 Implement the reusable, preview-scoped slice renderer and isolated resource/staging lifecycle. Test uncached distant chapters, a page crossing chapter boundaries, and an oversized chapter resolved with bounded splitting. Verify correct pixels for the intended slice, no intervening chapter reads, separate foreground staging during a delayed thumbnail load, cancellation and scratch cleanup, and rejection of scripts, external requests and paths outside the EPUB. Test bounded timeout/resource failure without affecting the reader.
+
+## 2. Visible demand and reader integration
+
+- [x] 2.1 Implement strict visible-row demand and a single-slot, replaceable scheduler. Use controllable completion tests for visible pages 1–5 changing to 20–25 after two complete: no obsolete pending job starts, late offscreen completions cannot publish or cache, overlapping demand is retained, and a selected offscreen row is excluded. Test partial rows and empty demand on Contents or hiding.
+- [x] 2.2 Connect the scheduler, descriptor, renderer and bounded caches. In EPUB reader tests verify initially visible rows fill while page 1 stays put, sidebar-only scrolling fills distant rows without moving or remounting the reader, clicks preempt thumbnail work and jump, a failed row does not stall others, and a revisited compatible cache hit requires no new content load. Replace the old distant-placeholder-only expectation while preserving navigation, keyboard and oversized foreground staging coverage.
+- [x] 2.3 Exercise stale delivery and cleanup during layout/appearance changes, close and rapid file replacement; assert no wrong-page image or late cache write, disk cleanup and unchanged cache ceilings. Update `README.md` to explain visible-row generation, placeholders, foreground priority and the distinction from Finder file thumbnails.
+
+## 3. Signed integration and Finder verification
+
+- [x] 3.1 Regenerate the Xcode project, run the full test suite and clean signed build, and inspect first/middle/far/last harness snapshots for local EPUB and DjVu samples. Run long EPUB sidebar-only browsing, rapid sidebar jumps, resize/zoom and replacement; record first reading pixels, first and complete visible thumbnail timings, render/cancellation counts, and separate BookLook and WebKit footprints with routine and transient peaks distinguished. Investigate responsiveness or memory regressions before marking complete.
+- [x] 3.2 Install the whole signed app, confirm preview-only PlugInKit registration, and try `qlmanage` as a smoke check. Ask for an actual Finder check: open an illustrated EPUB, wait for the initial visible rows, scroll the sidebar alone to distant rows and back, then click a row to jump. Record Finder results separately from harness evidence with the change.

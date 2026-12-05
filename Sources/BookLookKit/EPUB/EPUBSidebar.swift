@@ -143,18 +143,19 @@ final class EPUBSidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
         if showsThumbnails { requestThumbnailDemand() }
     }
 
-    /// The selected page comes first, followed by the visible rows in display order.
+    /// Take demand from the clipped table, not from the reading selection.
     var thumbnailPages: [Int] {
-        guard showsThumbnails, !isHiddenOrHasHiddenAncestor, !scrollView.bounds.isEmpty else { return [] }
-        let range = table.rows(in: scrollView.documentVisibleRect)
-        let selected = table.selectedRow
-        var pages = selected >= 0 && selected < pageCount ? [selected + 1] : []
-        if range.location != NSNotFound {
-            for row in range.location..<min(NSMaxRange(range), pageCount) where row != selected {
-                pages.append(row + 1)
-            }
+        guard showsThumbnails, window != nil, !isHiddenOrHasHiddenAncestor else { return [] }
+        let visible = scrollView.documentVisibleRect
+        guard !visible.isEmpty else { return [] }
+        let range = table.rows(in: visible)
+        guard range.location != NSNotFound, range.location < pageCount else { return [] }
+        let rows = (range.location..<min(NSMaxRange(range), pageCount)).filter {
+            table.rect(ofRow: $0).intersects(visible)
         }
-        return pages
+        let selected = table.selectedRow
+        let ordered = rows.contains(selected) ? [selected] + rows.filter { $0 != selected } : rows
+        return ordered.prefix(20).map { $0 + 1 }
     }
 
     func setThumbnail(_ image: NSImage, page: Int) {
@@ -181,7 +182,7 @@ final class EPUBSidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     override func viewDidHide() {
         super.viewDidHide()
-        lastDemand = nil
+        requestThumbnailDemand()
     }
 
     override func viewDidUnhide() {
@@ -351,7 +352,7 @@ final class EPUBSidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
             guard let self else { return }
             self.demandPending = false
             let pages = self.thumbnailPages
-            guard !pages.isEmpty, pages != self.lastDemand else { return }
+            guard pages != self.lastDemand else { return }
             self.lastDemand = pages
             self.onThumbnailDemand?()
         }

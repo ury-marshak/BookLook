@@ -195,6 +195,9 @@ final class EPUBReaderTests: XCTestCase {
     func testContentsAndPageThumbnailNavigation() async throws {
         try await withReader { reader, workspace in
             let sections = 250
+            var thumbnailEvents: [(String, Int)] = []
+            reader.thumbnailEvent = { thumbnailEvents.append(($0, $1)) }
+            defer { reader.thumbnailEvent = nil }
             reader.open(try makeBook(in: workspace, title: "Sidebar Book", sections: sections))
             _ = try await reader.snapshot(page: 1)
             let webView = try XCTUnwrap(descendant(of: reader.view, matching: { $0 as? WKWebView }))
@@ -241,8 +244,11 @@ final class EPUBReaderTests: XCTestCase {
             XCTAssertIdentical(window.firstResponder, table, "Explicitly choosing Thumbnails focuses its list")
             reader.view.layoutSubtreeIfNeeded()
             _ = try await reader.snapshot(page: 1)
-            try await eventually("the first page gets a thumbnail") { sidebar.hasThumbnail(for: 1) }
-            let firstLayoutKey = try await webView.evaluateJavaScript("reader.thumbnailKeys([1])[0]") as? String
+            try await eventually("all initially visible pages get thumbnails while reading page 1") {
+                let rows = sidebar.thumbnailPages
+                return rows.count > 1 && rows.allSatisfy { sidebar.hasThumbnail(for: $0) }
+            }
+            let firstLayoutKey = try await webView.evaluateJavaScript("reader.thumbnailTargets([1])[0].key") as? String
             XCTAssertFalse(try XCTUnwrap(firstLayoutKey).isEmpty)
             let start = try await bounds(in: webView)
             let distantRow = table.numberOfRows - 1
@@ -252,14 +258,25 @@ final class EPUBReaderTests: XCTestCase {
             XCTAssertEqual(placeholder.textField?.stringValue, "Page \(distantRow + 1)")
             XCTAssertNil(placeholder.imageView?.image)
             XCTAssertFalse(sidebar.hasThumbnail(for: distantRow + 1))
+            try await eventually("the uncached distant row fills without navigation") {
+                sidebar.hasThumbnail(for: distantRow + 1)
+            }
             let browsed = try await bounds(in: webView)
             XCTAssertEqual(browsed.scrollY, start.scrollY, accuracy: 1)
             XCTAssertEqual(browsed.mounted, start.mounted)
 
             table.selectRowIndexes(IndexSet(integer: table.numberOfRows - 1), byExtendingSelection: false)
-            try await eventually("selected page updates the mark and gets an image") {
+            try await eventually("selected page loads in the reader and updates the mark") {
                 let count = table.numberOfRows
-                return count > 1 && table.selectedRow == count - 1 && sidebar.hasThumbnail(for: count)
+                let state = try await self.bounds(in: webView)
+                return count > 1 && table.selectedRow == count - 1
+                    && state.pending == nil && state.mounted.contains(sections - 1) && !state.mounted.contains(0)
+                    && pageLabel.stringValue == "\(count) of \(count)" && abs(state.scrollY - (state.total - state.height)) <= 2
+            }
+            // Measurement on jump can change the final row number and clip.
+            table.scrollRowToVisible(table.numberOfRows - 1)
+            try await eventually("the visible final row fills after remeasurement") {
+                sidebar.hasThumbnail(for: table.numberOfRows)
             }
             let last = try await bounds(in: webView)
             XCTAssertEqual(last.scrollY, last.total - last.height, accuracy: 2)
@@ -274,13 +291,13 @@ final class EPUBReaderTests: XCTestCase {
             XCTAssertFalse(sidebar.hasThumbnail(for: 1))
             table.scrollRowToVisible(0)
             try await eventually("the first page is restored from disk without navigating") {
-                sidebar.hasThumbnail(for: 1)
+                thumbnailEvents.contains { $0 == ("cache-hit", 1) } && sidebar.hasThumbnail(for: 1)
             }
             let restored = try await bounds(in: webView)
             XCTAssertEqual(restored.scrollY, last.scrollY, accuracy: 1)
             XCTAssertEqual(restored.mounted, last.mounted)
             _ = try await webView.evaluateJavaScript("reader.reflow(1.25, false)")
-            let reflowedKey = try await webView.evaluateJavaScript("reader.thumbnailKeys([1])[0]") as? String
+            let reflowedKey = try await webView.evaluateJavaScript("reader.thumbnailTargets([1])[0].key") as? String
             XCTAssertNotEqual(reflowedKey, firstLayoutKey)
             try await eventually("the prior-layout thumbnail is invalidated") { !sidebar.hasThumbnail(for: 1) }
             let newCount = try await webView.evaluateJavaScript("reader.bounds().pages") as? Int
@@ -304,6 +321,128 @@ final class EPUBReaderTests: XCTestCase {
             XCTAssertFalse(sidebar.isHidden, "Switching modes keeps the sidebar visible")
             XCTAssertTrue(sidebar.focusList())
             XCTAssertFalse(sidebar.handleThumbnailArrow(down), "The Contents list does not consume thumbnail arrows")
+        }
+    }
+
+    @MainActor
+    func testThumbnailFailureDoesNotStallAndForegroundClickPreemptsTheRenderer() async throws {
+        try await withReader { reader, workspace in
+            var attempts: [Int] = []
+            var blockedPage: Int?
+            var cancelledPage: Int?
+            var waiting = false
+            reader.thumbnailTestRender = { page, _ in
+                attempts.append(page)
+                if page == 1 { throw CocoaError(.fileReadCorruptFile) }
+                if page == blockedPage {
+                    waiting = true
+                    do { try await Task.sleep(for: .seconds(20)) }
+                    catch { cancelledPage = page; throw error }
+                }
+                return NSImage(size: NSSize(width: 48, height: 48), flipped: false) { rect in
+                    NSColor.blue.setFill(); rect.fill(); return true
+                }
+            }
+            defer { reader.thumbnailTestRender = nil }
+            reader.open(try makeBook(in: workspace, title: "Preempt Thumbnails", sections: 32))
+            _ = try await reader.snapshotPageCount()
+            let live = try XCTUnwrap(descendant(of: reader.view, matching: { $0 as? WKWebView }))
+            let sidebar = try XCTUnwrap(descendant(of: reader.view, matching: { $0 as? EPUBSidebar }))
+            let table = try XCTUnwrap(descendant(of: sidebar, matching: { $0 as? NSTableView }))
+            try await eventually("failed row 1 does not stop page 2") { sidebar.hasThumbnail(for: 2) }
+            XCTAssertFalse(sidebar.hasThumbnail(for: 1))
+            XCTAssertEqual(attempts.filter { $0 == 1 }.count, 1)
+            let far = table.numberOfRows - 1
+            blockedPage = far + 1
+            table.scrollRowToVisible(far)
+            try await eventually("distant thumbnail is in flight") { waiting }
+            table.selectRowIndexes(IndexSet(integer: far), byExtendingSelection: false)
+            // Do not stand in for a second job after the first has been revoked.
+            blockedPage = nil
+            try await eventually("foreground jump cancels an in-flight thumbnail") {
+                let state = try await self.bounds(in: live)
+                return cancelledPage == far + 1 && state.mounted.contains(31) && state.pending == nil
+            }
+        }
+    }
+
+    @MainActor
+    func testLateThumbnailRepliesCannotPublishOrRecreateAnOldPreviewCache() async throws {
+        try await withReader { reader, workspace in
+            let first = try makeBook(in: workspace, title: "Old thumbnails", sections: 9)
+            let second = try makeBook(in: workspace, title: "New thumbnails", sections: 12)
+            var parent = workspace.appendingPathComponent("old-cache")
+            let oldParent = parent
+            try FileManager.default.createDirectory(at: oldParent, withIntermediateDirectories: true)
+            reader.makeThumbnailCache = { EPUBThumbnailDiskCache(parent: parent) }
+            var phase = "before"
+            var waiting: [String: CheckedContinuation<NSImage, Never>] = [:]
+            var finished = Set<String>()
+            var events: [(String, Int)] = []
+            func bitmap(_ color: NSColor) -> NSImage {
+                NSImage(size: NSSize(width: 48, height: 48), flipped: false) { rect in
+                    color.setFill(); rect.fill(); return true
+                }
+            }
+            let blue = bitmap(.blue), red = bitmap(.red)
+            reader.thumbnailEvent = { events.append(($0, $1)) }
+            reader.thumbnailTestRender = { number, _ in
+                if number != 1 || phase == "after" { return blue }
+                let id = phase
+                let late = await withCheckedContinuation { waiting[id] = $0 }
+                finished.insert(id)
+                return late
+            }
+            defer {
+                reader.stop()
+                reader.thumbnailEvent = nil
+                reader.thumbnailTestRender = nil
+                for reply in waiting.values { reply.resume(returning: red) }
+            }
+            reader.open(first)
+            try await eventually("an old-layout thumbnail is in flight") { waiting["before"] != nil }
+            let live = try XCTUnwrap(descendant(of: reader.view, matching: { $0 as? WKWebView }))
+            let sidebar = try XCTUnwrap(descendant(of: reader.view, matching: { $0 as? EPUBSidebar }))
+            let initial = try await live.evaluateJavaScript("reader.thumbnailTargets([1])[0].key") as? String
+            phase = "after"
+            reader.view.appearance = NSAppearance(named: .darkAqua)
+            try await eventually("appearance changes the layout key") {
+                let current = try await live.evaluateJavaScript("reader.thumbnailTargets([1])[0].key") as? String
+                return current != nil && current != initial
+            }
+            waiting.removeValue(forKey: "before")?.resume(returning: red)
+            try await eventually("new appearance produces the only accepted page 1 image") {
+                finished.contains("before") && sidebar.hasThumbnail(for: 1)
+            }
+            XCTAssertEqual(events.filter { $0 == ("published", 1) }.count, 1)
+            func privateDirectories(_ parent: URL) throws -> [String] {
+                try FileManager.default.contentsOfDirectory(atPath: parent.path)
+                    .filter { $0.hasPrefix("BookLook-thumbnails-") }
+            }
+            try await eventually("the accepted thumbnail is stored on disk") { try !privateDirectories(oldParent).isEmpty }
+
+            phase = "replacement"
+            _ = try await live.evaluateJavaScript("reader.reflow(1.35, true)")
+            try await eventually("outgoing preview has a thumbnail in flight") { waiting["replacement"] != nil }
+            parent = workspace.appendingPathComponent("new-cache")
+            let newParent = parent
+            try FileManager.default.createDirectory(at: newParent, withIntermediateDirectories: true)
+            phase = "new"
+            events.removeAll()
+            reader.open(second)
+            try await eventually("new preview is rendering with its own generation") { waiting["new"] != nil }
+            try await eventually("replacement clears the outgoing cache") { try privateDirectories(oldParent).isEmpty }
+            waiting.removeValue(forKey: "replacement")?.resume(returning: red)
+            try await eventually("outgoing thumbnail callback returns late") { finished.contains("replacement") }
+            XCTAssertFalse(sidebar.hasThumbnail(for: 1))
+            XCTAssertTrue(events.allSatisfy { $0.0 != "published" && $0.0 != "cache-hit" })
+            XCTAssertTrue(try privateDirectories(oldParent).isEmpty)
+
+            reader.stop()
+            waiting.removeValue(forKey: "new")?.resume(returning: red)
+            try await eventually("a thumbnail sent after close is drained") { finished.contains("new") }
+            XCTAssertFalse(sidebar.hasThumbnail(for: 1))
+            XCTAssertTrue(try privateDirectories(newParent).isEmpty)
         }
     }
 
@@ -860,6 +999,204 @@ final class EPUBReaderTests: XCTestCase {
     }
 
     @MainActor
+    func testThumbnailTargetsUseLiveMappingWithoutMovingTheReader() async throws {
+        try await withReader { reader, workspace in
+            let book = try makeBook(in: workspace, title: "Page slices", sections: 32)
+            reader.open(book)
+            _ = try await reader.snapshot(page: 1)
+            let browser = try XCTUnwrap(descendant(of: reader.view, matching: { $0 as? WKWebView }))
+            let before = try await bounds(in: browser)
+            let far = before.pages / 2
+            XCTAssertGreaterThan(far, 5)
+            let report = try await browser.evaluateJavaScript("""
+                JSON.stringify({
+                  before: reader.bounds(),
+                  targets: reader.thumbnailTargets([0, 1, 2, \(far), \(before.pages), \(before.pages + 1)]),
+                  after: reader.bounds()
+                })
+                """)
+            let data = Data(try XCTUnwrap(report as? String).utf8)
+            let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let original = try XCTUnwrap(fields["before"] as? NSDictionary)
+            XCTAssertEqual(original, fields["after"] as? NSDictionary)
+            let targets = try XCTUnwrap(fields["targets"] as? [Any])
+            XCTAssertTrue(targets[0] is NSNull)
+            XCTAssertTrue(targets[5] is NSNull)
+            let first = try XCTUnwrap(targets[1] as? [String: Any])
+            let neighbor = try XCTUnwrap(targets[2] as? [String: Any])
+            let distant = try XCTUnwrap(targets[3] as? [String: Any])
+            let last = try XCTUnwrap(targets[4] as? [String: Any])
+            let firstKey = try XCTUnwrap(first["key"] as? String)
+            let distantKey = try XCTUnwrap(distant["key"] as? String)
+            XCTAssertEqual(first["fraction"] as? Double, 0)
+            XCTAssertNotEqual(firstKey, neighbor["key"] as? String)
+            XCTAssertFalse(before.mounted.contains(try XCTUnwrap(distant["index"] as? Int)))
+            XCTAssertEqual(last["end"] as? Bool, true)
+            XCTAssertEqual((last["parts"] as? [[String: Any]])?.last?["spine"] as? Int, 31)
+
+            // Across the book, at least one estimated screenful crosses a chapter boundary.
+            let crossing = try await browser.evaluateJavaScript("""
+                reader.thumbnailTargets(Array.from({length: \(before.pages)}, (_, i) => i + 1))
+                  .some(t => t?.parts.length > 1 && t.parts[0].top <= 0 && t.parts[1].top > 0)
+                """)
+            XCTAssertEqual(crossing as? Bool, true)
+
+            _ = try await browser.evaluateJavaScript("""
+                const box = document.querySelector('iframe').contentDocument.createElement('div');
+                box.style.height = '500px'; document.querySelector('iframe').contentDocument.body.append(box);
+                """)
+            try await eventually("the distant row gets a new identity after live measurement") {
+                let key = try await browser.evaluateJavaScript("reader.thumbnailTargets([\(far)])[0]?.key")
+                return (key as? String).map { $0 != distantKey } ?? false
+            }
+            let remeasuredFirst = try await browser.evaluateJavaScript("reader.thumbnailTargets([1])[0].key") as? String
+            _ = try await browser.evaluateJavaScript("reader.page(\(before.pages))")
+            try await eventually("page 1 is unmounted after navigating away") {
+                let current = try await self.bounds(in: browser)
+                return current.pending == nil && !current.mounted.contains(0)
+            }
+            let unmountedFirst = try await browser.evaluateJavaScript("reader.thumbnailTargets([1])[0].key") as? String
+            XCTAssertNotNil(remeasuredFirst)
+            XCTAssertEqual(unmountedFirst, remeasuredFirst)
+
+            _ = try await browser.evaluateJavaScript("reader.reflow(1.25, false)")
+            let zoomed = try await browser.evaluateJavaScript("reader.thumbnailTargets([1])[0].key") as? String
+            XCTAssertNotEqual(zoomed, unmountedFirst)
+            _ = try await browser.evaluateJavaScript("reader.reflow(1.25, true)")
+            let dark = try await browser.evaluateJavaScript("reader.thumbnailTargets([1])[0].key") as? String
+            XCTAssertNotEqual(dark, zoomed)
+            let window = try XCTUnwrap(reader.view.window)
+            window.setContentSize(NSSize(width: before.width + 330, height: before.height + 70))
+            reader.view.layoutSubtreeIfNeeded()
+            try await eventually("thumbnail identity follows the resized layout") {
+                let key = try await browser.evaluateJavaScript("reader.thumbnailTargets([1])[0].key")
+                return (key as? String).map { $0 != dark } ?? false
+            }
+        }
+    }
+
+    @MainActor
+    func testIndependentThumbnailSliceCapturesDistantChaptersAndBoundedOversizedParts() async throws {
+        try await withReader { reader, workspace in
+            let file = try makeBook(in: workspace, title: "Thumbnail Slices", sections: 7)
+            func write(_ index: Int, _ body: String) throws {
+                try Data("<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Slice</title></head><body>\(body)</body></html>".utf8)
+                    .write(to: file.appendingPathComponent("OPS/Text/\(index).xhtml"))
+            }
+            func block(_ color: String, _ height: Int) -> String {
+                "<div style=\"height:\(height)px;background:\(color)\">Fixture text</div>"
+            }
+            try write(0, block("#ff0000", 1100))
+            let blocked = try LoopbackImageServer()
+            defer { blocked.listener.cancel() }
+            try await eventually("loopback fixture ready") { blocked.listener.port != nil }
+            let port = try XCTUnwrap(blocked.listener.port)
+            try write(3, block("#0000ff", 180) + """
+                <script>document.body.innerHTML = 'script ran';</script>
+                <img src="http://127.0.0.1:\(port.rawValue)/image"/><img src="../../../outside.svg"/>
+                """)
+            try write(4, block("#ff0000", 700))
+            let padding = String(repeating: "x", count: 1600)
+            try write(5, String(repeating: "<div data-pad=\"\(padding)\" style=\"height:12px;background:#00ff00\">big</div>",
+                                count: 2750))
+            try write(6, block("#0000ff", 180))
+            reader.open(file, showsSidebar: false)
+            _ = try await reader.snapshot(page: 1)
+            let live = try XCTUnwrap(descendant(of: reader.view, matching: { $0 as? WKWebView }))
+            try await eventually("initial chapter geometry settles") { try await self.bounds(in: live).mounted == [0] }
+            let foreground = try await bounds(in: live)
+            let package = try EPUBPackage.open(file)
+            let plan = try EPUBRenderPlan(package: package, isCancelled: { false })
+            XCTAssertTrue(plan.sections[5].oversized)
+            let compiled = try await WKContentRuleListStore.default().compileContentRuleList(
+                forIdentifier: "BookLookOffline-v1", encodedContentRuleList: EPUBSchemeHandler.offlineRulesJSON)
+            let rules = try XCTUnwrap(compiled)
+            let reads = ThumbnailReadTrace()
+            let renderer = EPUBThumbnailRenderer(file: file, package: package, plan: plan, rules: rules) { url, token in
+                TracedThumbnailSource(base: try openEPUBSource(url, isCancelled: { token.isCancelled }), trace: reads)
+            }
+            defer { renderer.stop() }
+            func target(_ index: Int, fraction: Double = 0, end: Bool = false) -> EPUBThumbnailTarget {
+                .init(key: "fixture", layout: 0, index: index, width: Int(foreground.width), height: Int(foreground.height),
+                      zoom: 1, dark: false, fraction: fraction, end: end,
+                      parts: [.init(spine: index, part: -1, top: 0, height: 500)])
+            }
+            func check(_ image: NSImage, y: Double, color: Int) throws {
+                let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+                let rep = NSBitmapImageRep(cgImage: cg)
+                let pixel = try XCTUnwrap(rep.colorAt(x: rep.pixelsWide / 2, y: Int(y * Double(rep.pixelsHigh)))?.usingColorSpace(.sRGB))
+                for (index, component) in [pixel.redComponent, pixel.greenComponent, pixel.blueComponent].enumerated() {
+                    if index == color { XCTAssertGreaterThan(component, 0.8, "\(pixel) at \(y)") }
+                    else { XCTAssertLessThan(component, 0.25, "\(pixel) at \(y)") }
+                }
+            }
+            let seam = try await renderer.render(target(3))
+            try check(seam, y: 0.15, color: 2)
+            try check(seam, y: 0.75, color: 0)
+            XCTAssertEqual(reads.chapters, ["OPS/Text/3.xhtml", "OPS/Text/4.xhtml"])
+            XCTAssertEqual(blocked.connectionCount, 0)
+            XCTAssertFalse(reads.paths.contains(where: { $0.contains("outside.svg") }))
+            let oversized = try await renderer.render(target(5, fraction: 0.61))
+            try check(oversized, y: 0.39, color: 1)
+            let end = try await renderer.render(target(6, end: true))
+            try check(end, y: 0.79, color: 2)
+            try check(end, y: 0.35, color: 1)
+            let after = try await bounds(in: live)
+            XCTAssertEqual(after.mounted, foreground.mounted)
+            XCTAssertEqual(after.scrollY, foreground.scrollY)
+            XCTAssertEqual(after.pages, foreground.pages)
+            XCTAssertEqual(EPUBThumbnailRenderer.resolve(fraction: 0.25, weights: [1, 3]).part, 1)
+            XCTAssertEqual(EPUBThumbnailRenderer.resolve(fraction: 0.25, weights: [1, 3]).fraction, 0)
+
+            func scratchNames() throws -> Set<String> {
+                Set(try FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)
+                    .filter { $0.hasPrefix("BookLook-windows-") })
+            }
+            renderer.stop()
+            let scratchBefore = try scratchNames()
+            let delayed = ThumbnailReadTrace()
+            let slow = EPUBThumbnailRenderer(file: file, package: package, plan: plan, rules: rules) { url, token in
+                TracedThumbnailSource(base: try openEPUBSource(url, isCancelled: { token.isCancelled }),
+                                      trace: delayed, stallPath: "OPS/Text/5.xhtml")
+            }
+            let job = Task { try await slow.render(target(5)) }
+            defer { job.cancel(); slow.stop() }
+            try await eventually("thumbnail staging entered its isolated source") { delayed.chapters == ["OPS/Text/5.xhtml"] }
+            let staged = try scratchNames().subtracting(scratchBefore)
+            XCTAssertFalse(staged.isEmpty)
+            _ = try await live.evaluateJavaScript("reader.jumpSpine(5, null, null)")
+            try await eventually("foreground stages and displays the same oversized chapter independently") {
+                let loaded = try await live.evaluateJavaScript("""
+                    reader.bounds().pending === null && Array.from(document.querySelectorAll('iframe')).some(
+                      f => f.contentDocument?.querySelector('[data-pad]'))
+                    """)
+                return loaded as? Bool == true
+            }
+            XCTAssertFalse(delayed.paths.contains("cancelled"), "Foreground should finish while the worker is still blocked")
+            job.cancel()
+            if case .success = await job.result { XCTFail("Cancelled thumbnail survived") }
+            try await eventually("cancelled thumbnail scratch is removed") { try scratchNames().isDisjoint(with: staged) }
+
+            let timedOut = EPUBThumbnailRenderer(file: file, package: package, plan: plan, rules: rules,
+                                                 timeLimit: .milliseconds(100)) { _, token in
+                while !token.isCancelled { Thread.sleep(forTimeInterval: 0.005) }
+                throw CancellationError()
+            }
+            let waitStart = ContinuousClock.now
+            do {
+                _ = try await timedOut.render(target(3))
+                XCTFail("A stalled renderer must time out")
+            } catch {
+                XCTAssertEqual(String(describing: error), "timedOut")
+                XCTAssertLessThan(waitStart.duration(to: .now), .seconds(1))
+            }
+            let finalReaderState = try await bounds(in: live)
+            XCTAssertNil(finalReaderState.pending)
+            XCTAssertGreaterThan(finalReaderState.scrollY, foreground.scrollY)
+        }
+    }
+
+    @MainActor
     private func isFragmentVisible(in webView: WKWebView, section: Int) async throws -> Bool {
         let result = try await webView.evaluateJavaScript("""
             (() => {
@@ -1035,6 +1372,30 @@ final class EPUBReaderTests: XCTestCase {
                 """, to: "OPS/Text/\(section).xhtml")
         }
         return book
+    }
+}
+
+private final class ThumbnailReadTrace: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [String] = []
+    var paths: [String] { lock.withLock { recorded } }
+    var chapters: [String] { paths.filter { $0.hasPrefix("OPS/Text/") } }
+    func append(_ path: String) { lock.withLock { recorded.append(path) } }
+}
+
+private struct TracedThumbnailSource: EPUBResourceSource {
+    let base: any EPUBResourceSource
+    let trace: ThumbnailReadTrace
+    var stallPath: String? = nil
+    func byteCount(for path: String) throws -> UInt64 { try base.byteCount(for: path) }
+    func stream(_ path: String, maxBytes: Int, isCancelled: () -> Bool, consume: (Data) throws -> Void) throws {
+        trace.append(path)
+        if path == stallPath {
+            while !isCancelled() { Thread.sleep(forTimeInterval: 0.005) }
+            trace.append("cancelled")
+            throw CancellationError()
+        }
+        try base.stream(path, maxBytes: maxBytes, isCancelled: isCancelled, consume: consume)
     }
 }
 

@@ -42,17 +42,24 @@ final class EPUBWindowCache: @unchecked Sendable {
         let split: EPUBChapterWindows
     }
 
-    private let maxDiskBytes = 384 << 20
-    private let maxAnchorBytes = 8 << 20
+    private let maxDiskBytes: Int
+    private let maxAnchorBytes: Int
     private let retainedBytesBeforeStaging: Int
+    private let stagingBudget: Int
     private var diskBytes = 0
     private var anchorBytes = 0
     private var entries: [String: Entry] = [:]
     private var recent: [String] = []
 
-    init(retainedBytesBeforeStaging: Int = 64 << 20) {
+    init(retainedBytesBeforeStaging: Int = 64 << 20, maxDiskBytes: Int = 384 << 20,
+         maxAnchorBytes: Int = 8 << 20, stagingBudget: Int = 192 << 20) {
         self.retainedBytesBeforeStaging = retainedBytesBeforeStaging
+        self.maxDiskBytes = maxDiskBytes
+        self.maxAnchorBytes = maxAnchorBytes
+        self.stagingBudget = stagingBudget
     }
+
+    func clear() { trim(diskLimit: 0, anchorLimit: 0) }
 
     func cachedChapter(_ path: String) -> Entry? {
         guard let entry = entries[path] else { return nil }
@@ -69,7 +76,7 @@ final class EPUBWindowCache: @unchecked Sendable {
         trim(diskLimit: retainedBytesBeforeStaging, anchorLimit: maxAnchorBytes)
         let storage = try EPUBWindowStorage()
         let split = try EPUBChapterWindows.make(path: path, source: source, storage: storage,
-                                                diskBudget: 192 << 20, anchorBudget: maxAnchorBytes,
+                                                diskBudget: stagingBudget, anchorBudget: maxAnchorBytes,
                                                 isCancelled: isCancelled)
         try checkEPUBCancellation(isCancelled)
         trim(diskLimit: maxDiskBytes - split.outputBytes, anchorLimit: maxAnchorBytes - split.anchorBytes)

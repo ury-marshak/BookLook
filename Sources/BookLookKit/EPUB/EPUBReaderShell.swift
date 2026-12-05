@@ -4,6 +4,26 @@ import Foundation
 enum EPUBReaderShell {
     static let policy = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src epub-res:; base-uri 'none'; form-action 'none'"
 
+    static let chapterThemeJS = #"""
+    function chapterTheme(zoom, dark) {
+      const text = dark ? '#ececec' : '#242424';
+      const background = dark ? '#202020' : '#ffffff';
+      const link = dark ? '#9fc4ff' : '#185dad';
+      return `
+        :root { color-scheme: ${dark ? 'dark' : 'light'}; background: ${background} !important;
+                overflow: hidden !important; font-size: ${100 * zoom}% !important; }
+        body { display: flow-root !important; box-sizing: border-box !important; height: auto !important;
+          min-height: 0 !important; overflow: visible !important; padding: 16px max(18px, 4vw) !important;
+          margin: 0 auto !important; max-inline-size: 49rem !important; color: ${text} !important;
+          background: none !important; overflow-wrap: anywhere; }
+        img, svg, video, table { max-inline-size: 100%; }
+        img { object-fit: contain; }
+        a:link, a:visited { color: ${link}; }
+        ${dark ? `body :where(p,span,div,li,blockquote,h1,h2,h3,h4,h5,h6) { color: inherit !important; background-color: transparent !important; }` : ''}
+      `;
+    }
+    """#
+
     static let html = Data(#"""
     <!doctype html>
     <html lang="en"><head><meta charset="utf-8">
@@ -16,6 +36,7 @@ enum EPUBReaderShell {
     <script>
     (() => {
       'use strict';
+      \#(chapterThemeJS)
       const book = document.getElementById('book');
       const send = payload => window.webkit.messageHandlers.reader.postMessage(payload);
       const mounted = new Map();
@@ -103,26 +124,34 @@ enum EPUBReaderShell {
       const pageCount = () => Math.max(1, Math.ceil(total() / Math.max(1, innerHeight)));
       const offsetForPage = (page, count, end) => count <= 1 ? 0 :
         end * Math.max(0, Math.min(count - 1, page - 1)) / (count - 1);
-      const pageOffset = page => offsetForPage(page, pageCount(), bottom());
       const currentPage = () => bottom() <= 0 ? 1 :
         Math.max(1, Math.min(pageCount(), 1 + Math.round(offsetY() / bottom() * (pageCount() - 1))));
 
-      // Page numbers can be renumbered as distant measurements change. Reuse
-      // a thumbnail only when the current page maps to the same book range.
-      function thumbnailKey(page) {
-        if (page < 1 || page > pageCount()) return "";
-        const y = pageOffset(page);
-        const start = position(y).index;
-        const end = position(Math.min(total(), y + innerHeight - 1)).index;
-        if (end - start >= frameLimit()) return "";
-        const key = [innerWidth, innerHeight, zoom, dark ? 1 : 0];
-        // Identity stays stable when an earlier oversized chapter expands.
-        for (let index = start; index <= end; index++) {
+      function pageTarget(page) {
+        const count = pageCount();
+        if (!sections.length || !Number.isInteger(page) || page < 1 || page > count) return null;
+        const y = offsetForPage(page, count, bottom());
+        return { ...position(y), y, end: page > 1 && page === count };
+      }
+
+      // Read the live height map without changing its mounts, estimates or scroll.
+      // Part identities are package-relative, not transient scheme-handler URLs.
+      function thumbnailTarget(page) {
+        const target = pageTarget(page);
+        if (!target || innerWidth <= 0 || innerHeight <= 0) return null;
+        const parts = [];
+        for (let index = target.index; index < sections.length; index++) {
+          const top = prefix(index) - target.y;
+          if (top >= innerHeight) break;
+          if (parts.length >= frameLimit()) return null;
           const section = sections[index];
-          if (!section.url) return "";
-          key.push(section.group.id, section.part ?? -1, Math.round((prefix(index) - y) / 8));
+          parts.push({ spine: section.group.id, part: section.part ?? -1,
+                       top, height: heights[index] });
         }
-        return key.join(":");
+        const key = JSON.stringify([2, innerWidth, innerHeight, zoom, dark, target.end,
+                                    target.fraction, parts.map(p => [p.spine, p.part, p.top, p.height])]);
+        return { key, layout, index: target.index, width: innerWidth, height: innerHeight,
+                 zoom, dark, fraction: target.fraction, end: target.end, parts };
       }
 
       function findFragment(document, fragment) {
@@ -300,21 +329,7 @@ enum EPUBReaderShell {
       function applyTheme(entry) {
         if (!entry.document) return;
         entry.tocOffsets = null;
-        const text = dark ? '#ececec' : '#242424';
-        const background = dark ? '#202020' : '#ffffff';
-        const link = dark ? '#9fc4ff' : '#185dad';
-        entry.style.textContent = `
-          :root { color-scheme: ${dark ? 'dark' : 'light'}; background: ${background} !important;
-                  overflow: hidden !important; font-size: ${100 * zoom}% !important; }
-          body { display: flow-root !important; box-sizing: border-box !important; height: auto !important;
-            min-height: 0 !important; overflow: visible !important; padding: 16px max(18px, 4vw) !important;
-            margin: 0 auto !important; max-inline-size: 49rem !important; color: ${text} !important;
-            background: none !important; overflow-wrap: anywhere; }
-          img, svg, video, table { max-inline-size: 100%; }
-          img { object-fit: contain; }
-          a:link, a:visited { color: ${link}; }
-          ${dark ? `body :where(p,span,div,li,blockquote,h1,h2,h3,h4,h5,h6) { color: inherit !important; background-color: transparent !important; }` : ''}
-        `;
+        entry.style.textContent = chapterTheme(zoom, dark);
       }
       function measure(entry) {
         const body = entry.document?.body;
@@ -566,10 +581,14 @@ enum EPUBReaderShell {
         stageFailed(id, reason) {
           if (staging?.id === id && sameDemand(staging, expansionTarget())) send({ type: 'failure', reason });
         },
-        thumbnailKeys(pages) { return pages.map(thumbnailKey); },
+        thumbnailTargets(pages) { return pages.map(thumbnailTarget); },
         page(page, token = null) {
-          const target = position(pageOffset(page));
-          jump(target.index, target.fraction, null, token, page > 1 && page >= pageCount());
+          const target = pageTarget(Math.min(page, pageCount()));
+          if (target) jump(target.index, target.fraction, null, token, target.end);
+        },
+        end() {
+          const target = pageTarget(pageCount());
+          if (target) jump(target.index, target.fraction, null, null, target.end);
         },
         snapshotPage(page, token) {
           if (!snapshot || page < 1 || page > snapshot.count) return;

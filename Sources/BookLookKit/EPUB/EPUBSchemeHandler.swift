@@ -19,20 +19,51 @@ final class EPUBSchemeHandler: NSObject, WKURLSchemeHandler {
     private let package: EPUBPackage
     private let plan: EPUBRenderPlan
     private let windows: EPUBWindowCache
+    private let source: any EPUBResourceSource
+    private let thumbnail: Bool
+    private var thumbnailBudget: ThumbnailBudget?
     private var staging: EPUBCancellation?
     // Only the trusted shell gets these URLs. Book markup cannot invent a
     // request that re-stages a chapter after its scratch files were evicted.
     private var stagedRoutes: [String: (id: String, count: Int)] = [:]
-    private let queue = DispatchQueue(label: "local.booklook.epub.resources", qos: .userInitiated)
+    private let queue: DispatchQueue
     private var inFlight: [ObjectIdentifier: (task: any WKURLSchemeTask, cancellation: EPUBCancellation)] = [:]
+
+    // WebKit content-blocker regexes do not support alternatives.
+    static let offlineRulesJSON = #"["# + ["http:", "https:", "ws:", "wss:", "ftp:", "file:"].map { scheme in
+        #"{"trigger":{"url-filter":"^"# + scheme + #""},"action":{"type":"block"}}"#
+    }.joined(separator: ",") + "]"
 
     private var origin: String { "\(Self.scheme)://\(host)" }
     var shellURL: URL { URL(string: "\(origin)/reader")! }
 
-    init(package: EPUBPackage, plan: EPUBRenderPlan, windows: EPUBWindowCache) {
+    init(package: EPUBPackage, plan: EPUBRenderPlan, windows: EPUBWindowCache,
+         thumbnailSource: (any EPUBResourceSource)? = nil) {
         self.package = package
         self.plan = plan
         self.windows = windows
+        self.source = thumbnailSource ?? package.source
+        self.thumbnail = thumbnailSource != nil
+        queue = DispatchQueue(label: "local.booklook.epub.resources", qos: thumbnail ? .utility : .userInitiated)
+    }
+
+    func beginThumbnail() { thumbnailBudget = ThumbnailBudget() }
+    var thumbnailExhausted: Bool { thumbnailBudget?.exhausted.isCancelled ?? false }
+
+    func finishThumbnail() {
+        cancelAll()
+        thumbnailBudget = nil
+        stagedRoutes.removeAll()
+        let windows = self.windows
+        queue.async { windows.clear() }
+    }
+
+    // Admission on the main actor; byte accounting only on the resource queue.
+    private final class ThumbnailBudget: @unchecked Sendable {
+        @MainActor var requestsRemaining = 96
+        var bytesRemaining: UInt64 = 24 << 20
+        var decodedBytesRemaining: UInt64 = 48 << 20
+        let exhausted = EPUBCancellation()
     }
 
     func url(for path: String, part: Int? = nil) -> URL? {
@@ -88,7 +119,7 @@ final class EPUBSchemeHandler: NSObject, WKURLSchemeHandler {
         cancelStaging()
         let token = EPUBCancellation()
         staging = token
-        let windows = self.windows, source = package.source
+        let windows = self.windows, source = self.source
         queue.async { [weak self] in
             let result = Result {
                 let split = try windows.chapter(path, source: source, isCancelled: { token.isCancelled }).split
@@ -117,13 +148,23 @@ final class EPUBSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
         if url == shellURL {
-            reply(task, url: url, data: EPUBReaderShell.html, type: "text/html; charset=utf-8", policy: EPUBReaderShell.policy)
+            let html = thumbnail ? EPUBThumbnailSliceShell.html : EPUBReaderShell.html
+            reply(task, url: url, data: html, type: "text/html; charset=utf-8", policy: EPUBReaderShell.policy)
             return
         }
         guard let path = path(for: url), let resource = package.manifest[path],
               let type = Self.allowedType(resource.mediaType) else {
             task.didFailWithError(URLError(.fileDoesNotExist))
             return
+        }
+        let budget = thumbnailBudget
+        if thumbnail {
+            guard let budget, budget.requestsRemaining > 0 else {
+                budget?.exhausted.cancel()
+                task.didFailWithError(URLError(.dataLengthExceedsMaximum))
+                return
+            }
+            budget.requestsRemaining -= 1
         }
         let part = part(of: url, path: path)
         let isOversized = plan.oversizedPaths.contains(path)
@@ -134,22 +175,46 @@ final class EPUBSchemeHandler: NSObject, WKURLSchemeHandler {
         let key = ObjectIdentifier(task)
         let cancellation = EPUBCancellation()
         inFlight[key] = (task, cancellation)
-        let source = package.source
+        let source = self.source
         let windows = self.windows
         queue.async { [weak self] in
             let result = Result {
                 try checkEPUBCancellation { cancellation.isCancelled }
+                func charge(_ bytes: UInt64) throws {
+                    guard let budget else { return }
+                    guard bytes <= budget.bytesRemaining else {
+                        budget.exhausted.cancel()
+                        throw EPUBError.oversizedResource(path)
+                    }
+                    budget.bytesRemaining -= bytes
+                }
                 let data: Data
                 if let part {
                     guard let entry = windows.cachedChapter(path) else { throw MissingWindow.evicted }
                     guard entry.split.windows.indices.contains(part) else { throw URLError(.fileDoesNotExist) }
-                    data = try Data(contentsOf: entry.split.windows[part].file)
+                    let window = entry.split.windows[part]
+                    if budget != nil {
+                        let values = try window.file.resourceValues(forKeys: [.fileSizeKey])
+                        guard let size = values.fileSize, size >= 0 else { throw EPUBError.unreadableResource(path) }
+                        try charge(UInt64(size))
+                    }
+                    data = try Data(contentsOf: window.file)
                 } else {
+                    if budget != nil { try charge(source.byteCount(for: path)) }
                     data = try source.read(path, maxBytes: type.hasPrefix("image/") ? 16 << 20 : EPUBChapterWindows.inlineLimit,
                                            isCancelled: { cancellation.isCancelled })
                 }
                 try checkEPUBCancellation { cancellation.isCancelled }
-                return try Self.prepare(data, type: type)
+                return try Self.prepare(data, type: type) { width, height in
+                    guard let budget else { return }
+                    // Allow for wide-color backing, not just the compressed bytes.
+                    let bytes = UInt64(width * height * 8)
+                    guard bytes <= budget.decodedBytesRemaining else {
+                        budget.exhausted.cancel()
+                        throw EPUBError.oversizedResource(path)
+                    }
+                    budget.decodedBytesRemaining -= bytes
+                }
             }
             // Deliver this result before reading another resource. This bounds
             // pending decoded payloads as well as active decompressions.
@@ -224,7 +289,8 @@ final class EPUBSchemeHandler: NSObject, WKURLSchemeHandler {
         }
     }
 
-    nonisolated private static func prepare(_ data: Data, type: String) throws -> (data: Data, type: String) {
+    nonisolated private static func prepare(_ data: Data, type: String,
+                                            admitRaster: (Int, Int) throws -> Void) throws -> (data: Data, type: String) {
         if isMarkup(type) { return (try EPUBChapter.html(data), "text/html; charset=utf-8") }
         if !type.hasPrefix("image/") || type == "image/svg+xml" { return (data, type) }
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
@@ -236,6 +302,8 @@ final class EPUBSchemeHandler: NSObject, WKURLSchemeHandler {
         // Bound the decompressed WebKit image footprint; size on disk alone is
         // not a useful bound. ImageIO can downsample without a full-size image.
         let maxDimension = 1_320
+        let scale = min(1, Double(maxDimension) / Double(max(width, height)))
+        try admitRaster(max(1, Int(ceil(Double(width) * scale))), max(1, Int(ceil(Double(height) * scale))))
         if max(width, height) <= maxDimension && CGImageSourceGetCount(source) == 1 { return (data, type) }
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

@@ -21,7 +21,6 @@ public final class EPUBPreviewController: NSViewController {
     private var viewportLoaded = false
     private var failure: EPUBPreviewFailure?
     private var zoom: Double = 1
-    private var page = 1
     private var pageCount = 1
     private var scrollOffset: Double = 0
     private var lastLayout = 0
@@ -29,7 +28,19 @@ public final class EPUBPreviewController: NSViewController {
     private var readyToken: Int?
     private var thumbnailJob: Task<Void, Never>?
     private var thumbnailCache: EPUBThumbnailDiskCache?
+    var makeThumbnailCache: () -> EPUBThumbnailDiskCache = { EPUBThumbnailDiskCache() }
+    private var thumbnailRenderer: EPUBThumbnailRenderer?
+    private var thumbnailRules: WKContentRuleList?
+    private var thumbnailFile: URL?
+    private var thumbnailDemand = EPUBThumbnailDemand()
+    private var thumbnailFailures = Set<Int>()
     private var thumbnailEpoch = 0
+    private var thumbnailNotBefore = ContinuousClock.now
+    #if DEBUG
+    var testThumbnailsEnabled = true
+    var thumbnailEvent: ((String, Int) -> Void)?
+    var thumbnailTestRender: ((Int, EPUBThumbnailTarget) async throws -> NSImage)?
+    #endif
     private var dark: Bool { view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua }
 
     public override func loadView() {
@@ -79,7 +90,9 @@ public final class EPUBPreviewController: NSViewController {
         status.isHidden = false
         let token = EPUBCancellation()
         cancellation = token
-        thumbnailCache = EPUBThumbnailDiskCache()
+        thumbnailCache = makeThumbnailCache()
+        thumbnailFile = url
+        thumbnailNotBefore = .now + .milliseconds(120)
         startupDeadline = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .seconds(15)) } catch { return }
             guard let self, self.cancellation === token else { return }
@@ -111,6 +124,12 @@ public final class EPUBPreviewController: NSViewController {
         viewportLoaded = false
         thumbnailJob?.cancel()
         thumbnailJob = nil
+        thumbnailRenderer?.stop()
+        thumbnailRenderer = nil
+        thumbnailRules = nil
+        thumbnailFile = nil
+        thumbnailDemand = EPUBThumbnailDemand()
+        thumbnailFailures.removeAll()
         thumbnailEpoch += 1
         if let cache = thumbnailCache { Task(priority: .utility) { await cache.close() } }
         thumbnailCache = nil
@@ -133,7 +152,6 @@ public final class EPUBPreviewController: NSViewController {
         sidebar.updatePosition(contentsRow: nil, updatingContents: true, page: 0, pageCount: 0)
         sidebar.clearThumbnails()
         lastLayout = 0
-        page = 1
         pageCount = 1
         scrollOffset = 0
         zoom = 1
@@ -146,12 +164,10 @@ public final class EPUBPreviewController: NSViewController {
         configuration.websiteDataStore = .nonPersistent()
         configuration.setURLSchemeHandler(handler, forURLScheme: EPUBSchemeHandler.scheme)
         configuration.userContentController.add(EPUBMessageRelay(self), name: "reader")
-        // WebKit content-blocker regexes do not support alternatives.
-        let rules = #"["# + ["http:", "https:", "ws:", "wss:", "ftp:", "file:"].map { scheme in
-            #"{"trigger":{"url-filter":"^"# + scheme + #""},"action":{"type":"block"}}"#
-        }.joined(separator: ",") + "]"
-        // Install the content rules before any untrusted document can load.
-        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "BookLookOffline-v1", encodedContentRuleList: rules) { [weak self] list, error in
+        // Install the content rules before any untrusted document can load;
+        // the thumbnail renderer will use the same rules on its own origin.
+        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "BookLookOffline-v1",
+            encodedContentRuleList: EPUBSchemeHandler.offlineRulesJSON) { [weak self] list, error in
             Task { @MainActor [weak self] in
                 guard let self, self.cancellation === token, !token.isCancelled else { return }
                 guard let list else {
@@ -159,6 +175,7 @@ public final class EPUBPreviewController: NSViewController {
                     return
                 }
                 configuration.userContentController.add(list)
+                self.thumbnailRules = list
                 self.prepareBrowser(configuration, package: package, handler: handler)
             }
         }
@@ -219,12 +236,12 @@ public final class EPUBPreviewController: NSViewController {
             let layout = data["layout"] as? Int ?? 0
             if lastLayout != layout || pageCount != count {
                 lastLayout = layout
-                thumbnailEpoch += 1
-                sidebar.clearThumbnails()
+                invalidateThumbnails()
             }
+            let offset = data["offset"] as? Double ?? 0
+            if offset != scrollOffset { prioritizeReading() }
             self.pageCount = count
-            self.page = page
-            scrollOffset = data["offset"] as? Double ?? 0
+            scrollOffset = offset
             sidebar.updatePosition(contentsRow: data["tocRow"] as? Int, updatingContents: data["tocPending"] as? Bool != true,
                                    page: page, pageCount: count)
             viewportLoaded = data["loaded"] as? Bool == true
@@ -233,8 +250,8 @@ public final class EPUBPreviewController: NSViewController {
                 startupDeadline = nil
                 status.isHidden = true
                 sidebarMode.isEnabled = true
-                scheduleThumbnail()
             }
+            scheduleThumbnail()
         default: break
         }
     }
@@ -243,6 +260,9 @@ public final class EPUBPreviewController: NSViewController {
         guard let handler, let browser, let plan = renderPlan, let request = data["id"] as? Int else { return }
         guard let index = data["index"] as? Int else { handler.cancelStaging(); return }
         guard plan.sections.indices.contains(index), plan.sections[index].oversized else { return }
+        prioritizeReading()
+        viewportLoaded = false
+        scheduleThumbnail()
         let path = plan.sections[index].path
         let rows = tocByPath[path] ?? []
         let fragment = data["fragment"] as? String
@@ -281,20 +301,27 @@ public final class EPUBPreviewController: NSViewController {
 
     private func navigate(_ target: EPUBTarget, contentsRow: Int? = nil) {
         guard let index = renderPlan?.index(for: target.path) else { return }
+        prioritizeReading()
         let args: [String: Any] = ["index": index, "fragment": target.fragment as Any? ?? NSNull(),
                                    "row": contentsRow as Any? ?? NSNull()]
         browser?.callAsyncJavaScript("reader.jumpSpine(index, fragment, row)", arguments: args, in: nil, in: .page) { _ in }
     }
 
     private func navigate(page: Int) {
+        prioritizeReading()
         browser?.evaluateJavaScript("reader.page(\(page))", completionHandler: nil)
     }
 
     private func handle(_ command: EPUBReaderWebView.Command) {
         switch command {
         case .first: navigate(page: 1)
-        case .last: navigate(page: pageCount)
-        case .step(let delta): browser?.evaluateJavaScript("reader.step(\(delta))", completionHandler: nil)
+        case .last:
+            prioritizeReading()
+            // Native position messages can lag a live reflow.
+            browser?.evaluateJavaScript("reader.end()", completionHandler: nil)
+        case .step(let delta):
+            prioritizeReading()
+            browser?.evaluateJavaScript("reader.step(\(delta))", completionHandler: nil)
         case .zoom(let factor):
             zoom = min(3, max(0.65, zoom * factor))
             updateAppearance()
@@ -305,59 +332,133 @@ public final class EPUBPreviewController: NSViewController {
     }
 
     private func updateAppearance() {
-        browser?.evaluateJavaScript("reader.reflow(\(zoom), \(dark))", completionHandler: nil)
+        guard let browser else { return }
+        invalidateThumbnails()
+        prioritizeReading()
+        browser.evaluateJavaScript("reader.reflow(\(zoom), \(dark))", completionHandler: nil)
+    }
+
+    private func prioritizeReading() {
+        thumbnailNotBefore = .now + .milliseconds(120)
+        if thumbnailDemand.revoke() { thumbnailJob?.cancel() }
+    }
+
+    private func invalidateThumbnails() {
+        thumbnailEpoch += 1
+        thumbnailFailures.removeAll()
+        sidebar.clearThumbnails()
+        if thumbnailDemand.revoke() { thumbnailJob?.cancel() }
     }
 
     private func scheduleThumbnail() {
-        guard let browser, let cache = thumbnailCache, thumbnailJob == nil,
-              sidebar.thumbnailPages.prefix(20).contains(where: { !sidebar.hasThumbnail(for: $0) }) else { return }
+        #if DEBUG
+        guard testThumbnailsEnabled else { return }
+        #endif
+        let rows = viewportLoaded ? sidebar.thumbnailPages : []
+        if thumbnailDemand.replace(with: rows) { thumbnailJob?.cancel() }
+        thumbnailFailures.formIntersection(rows)
+        guard thumbnailJob == nil, let cache = thumbnailCache, let browser,
+              rows.contains(where: needsThumbnail) else { return }
         thumbnailJob = Task(priority: .utility) { @MainActor [weak self, weak browser] in
-            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
-            guard let self, let browser, self.browser === browser, self.thumbnailCache === cache else { return }
-            let demand = Array(self.sidebar.thumbnailPages.prefix(20))
-            let requested = demand.filter { !self.sidebar.hasThumbnail(for: $0) }
-            let epoch = self.thumbnailEpoch
-            let page = self.page
-            let loaded = self.viewportLoaded
-            let startOffset = self.scrollOffset
+            guard let self, let browser, self.thumbnailCache === cache else { return }
             defer {
                 if self.thumbnailCache === cache {
                     self.thumbnailJob = nil
-                    if self.thumbnailEpoch != epoch || self.page != page || self.viewportLoaded != loaded
-                        || self.scrollOffset != startOffset
-                        || Array(self.sidebar.thumbnailPages.prefix(20)) != demand { self.scheduleThumbnail() }
+                    self.scheduleThumbnail()
                 }
             }
-            guard !requested.isEmpty else { return }
-            let result = try? await browser.callAsyncJavaScript("return reader.thumbnailKeys(pages)",
-                arguments: ["pages": requested], in: nil, contentWorld: .page)
-            guard self.thumbnailCache === cache, self.thumbnailEpoch == epoch,
-                  let keys = result as? [String], keys.count == requested.count else { return }
-            let images = await cache.read(keys.filter { !$0.isEmpty })
-            guard self.thumbnailCache === cache, self.thumbnailEpoch == epoch else { return }
-            let visible = Set(self.sidebar.thumbnailPages)
-            for (row, key) in zip(requested, keys) where visible.contains(row) {
-                if let image = images[key] { self.sidebar.setThumbnail(NSImage(cgImage: image, size: .zero), page: row) }
+            do {
+                while ContinuousClock.now < self.thumbnailNotBefore {
+                    try await Task.sleep(until: self.thumbnailNotBefore, clock: .continuous)
+                }
+                try Task.checkCancellation()
+            } catch { return }
+            self.thumbnailDemand.replace(with: self.viewportLoaded ? self.sidebar.thumbnailPages : [])
+            guard let page = self.thumbnailDemand.rows.first(where: self.needsThumbnail),
+                  let ticket = self.thumbnailDemand.begin(page) else { return }
+            defer { self.thumbnailDemand.finish(ticket) }
+            let epoch = self.thumbnailEpoch
+            @MainActor
+            func isCurrent() -> Bool {
+                self.thumbnailCache === cache && self.browser === browser && self.thumbnailEpoch == epoch
+                    && !Task.isCancelled && self.viewportLoaded && self.sidebar.thumbnailPages.contains(page)
+                    && self.thumbnailDemand.accepts(ticket)
             }
-            // Only the reading viewport can make a new thumbnail. Disk hits
-            // for other rows never mount frames or move the reading position.
-            guard self.page == page, self.viewportLoaded, visible.contains(page),
-                  !self.sidebar.hasThumbnail(for: page),
-                  let index = requested.firstIndex(of: page) else { return }
-            let offset = self.scrollOffset
-            let bounds = browser.bounds
-            guard !bounds.isEmpty else { return }
-            // Leave headroom for a Retina backing store, even in a tall, narrow preview.
-            let width = max(1, Int(min(96, 256 * bounds.width / bounds.height)))
-            guard let image = try? await self.capture(browser, width: width),
-                  self.thumbnailCache === cache, self.thumbnailEpoch == epoch,
-                  self.page == page, self.viewportLoaded, abs(self.scrollOffset - offset) <= 2,
-                  self.sidebar.thumbnailPages.contains(page) else { return }
+            guard let target = await self.thumbnailTarget(page, in: browser) else {
+                if isCurrent() { self.thumbnailFailures.insert(page) }
+                return
+            }
+            guard isCurrent(), target.layout == self.lastLayout else { return }
+            let cached = await cache.read([target.key])[target.key]
+            guard isCurrent() else { return }
+            let image: NSImage
+            if let cached {
+                image = NSImage(cgImage: cached, size: .zero)
+            } else {
+                do {
+                    image = try await self.renderThumbnail(page, target: target)
+                } catch {
+                    #if DEBUG
+                    self.thumbnailEvent?(isCurrent() ? "failed" : "cancelled", page)
+                    #endif
+                    if isCurrent() { self.thumbnailFailures.insert(page) }
+                    return
+                }
+            }
+            guard isCurrent() else { return }
+            guard let current = await self.thumbnailTarget(page, in: browser) else {
+                if isCurrent() { self.thumbnailFailures.insert(page) }
+                return
+            }
+            guard isCurrent(), current.key == target.key, current.layout == target.layout else { return }
             self.sidebar.setThumbnail(image, page: page)
-            if !keys[index].isEmpty, let bitmap = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                await cache.store(bitmap, for: keys[index])
+            #if DEBUG
+            self.thumbnailEvent?(cached == nil ? "published" : "cache-hit", page)
+            #endif
+            if cached == nil, let bitmap = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                await cache.store(bitmap, for: target.key)
             }
         }
+    }
+
+    private func needsThumbnail(_ page: Int) -> Bool {
+        !sidebar.hasThumbnail(for: page) && !thumbnailFailures.contains(page)
+    }
+
+    private final class TargetReply {
+        var received = false
+        var json: String?
+    }
+
+    private func thumbnailTarget(_ page: Int, in browser: WKWebView) async -> EPUBThumbnailTarget? {
+        let reply = TargetReply()
+        let deadline = ContinuousClock.now + .seconds(1)
+        browser.callAsyncJavaScript("return JSON.stringify(reader.thumbnailTargets([page])[0])",
+            arguments: ["page": page], in: nil, in: .page) { [weak reply] result in
+            if case .success(let value) = result { reply?.json = value as? String }
+            reply?.received = true
+        }
+        // Cancelling an await does not guarantee that WebKit replies. Do not
+        // hold the sole thumbnail slot hostage to the live browser.
+        while !Task.isCancelled, ContinuousClock.now < deadline {
+            if reply.received {
+                return reply.json.flatMap { try? JSONDecoder().decode(EPUBThumbnailTarget.self, from: Data($0.utf8)) }
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return nil
+    }
+
+    private func renderThumbnail(_ page: Int, target: EPUBThumbnailTarget) async throws -> NSImage {
+        #if DEBUG
+        thumbnailEvent?("render", page)
+        if let thumbnailTestRender { return try await thumbnailTestRender(page, target) }
+        #endif
+        if thumbnailRenderer == nil, let file = thumbnailFile, let package, let renderPlan, let rules = thumbnailRules {
+            thumbnailRenderer = EPUBThumbnailRenderer(file: file, package: package, plan: renderPlan, rules: rules)
+        }
+        guard let thumbnailRenderer else { throw CancellationError() }
+        return try await thumbnailRenderer.render(target)
     }
 
     public func snapshotPageCount() async throws -> Int {
@@ -402,10 +503,9 @@ public final class EPUBPreviewController: NSViewController {
         }
     }
 
-    private func capture(_ browser: WKWebView, width: Int? = nil) async throws -> NSImage {
+    private func capture(_ browser: WKWebView) async throws -> NSImage {
         let config = WKSnapshotConfiguration()
         config.rect = browser.bounds
-        if let width { config.snapshotWidth = NSNumber(value: width) }
         config.afterScreenUpdates = true
         return try await browser.takeSnapshot(configuration: config)
     }

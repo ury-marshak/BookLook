@@ -1,12 +1,10 @@
 # BookLook: Quick Look for EPUB and DjVu
 
 ## What this is
-A macOS Quick Look preview extension for `.epub`, packaged in a small host app
-called BookLook. EPUBs open with Space in Finder; BookLook does not supply their
-file thumbnails. DjVu (`.djvu`/`.djv`) is planned in Phase 3. Personal project,
-not distributed (yet).
-
-The implementation roadmap is in `roadmap.md`. This file describes what we're building and how to work.
+BookLook is a macOS Quick Look preview extension for EPUB (`.epub`) and DjVu
+(`.djvu`/`.djv`), packaged in a small host app. Supported files open with Space
+in Finder; BookLook does not supply their Finder file thumbnails. This is a
+personal project, not currently distributed.
 
 ## Target experience: match stock PDF Quick Look
 - Continuous vertical scrolling through the **entire** document. Never truncate it or
@@ -19,8 +17,8 @@ The implementation roadmap is in `roadmap.md`. This file describes what we're bu
 - Follows light/dark mode. The first screen appears almost immediately; the rest loads in the background.
 - Leave Space and Esc to Quick Look, and leave arrow keys to Finder except for Up/Down
   delivered to the focused EPUB page-thumbnail list, where they step through the book.
-  Finder forwarding of those keys is a deferred follow-up in `roadmap.md`.
-- Finder file thumbnails for EPUB are out of scope. The in-preview sidebar stays.
+  Finder may consume those keys before they reach the preview.
+- Finder file thumbnails are out of scope. The in-preview sidebar stays.
 
 ## Large documents: windowed loading, not caps
 - Keep only a window of content loaded at a time (e.g. a few hundred pages or the
@@ -96,9 +94,8 @@ Besides explaining how to enable the preview extension, the host app supports:
    (harness peak-memory log, or `footprint` on the extension process).
 
 ## Working agreement
-- Follow `roadmap.md` one phase at a time. Tick off its checklist items as you go.
-- If the roadmap turns out wrong or incomplete, update `roadmap.md` and tell me why before
-  going a different way.
-- At the end of each phase: everything in the phase's "Done when" list passes. Then stop,
-  summarize, and ask me to check it visually in Finder.
+- Use `openspec/specs/` for current behavior and active OpenSpec changes for
+  planned work. Keep verification results with the change.
+- After a preview behavior change, summarize the results and ask me to check it
+  visually in Finder.
 - Sample files live in `samples/`. Ask me if a needed kind of sample is missing.

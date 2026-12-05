@@ -62,6 +62,22 @@ enum PreviewHarness {
     static func run(_ arguments: [String]) -> Int32 {
         do {
             #if DEBUG
+            if arguments.count == 3, arguments[0] == "--epub-thumbnail-probe",
+               ["--baseline", "--capture"].contains(arguments[2]) {
+                let input = URL(fileURLWithPath: arguments[1])
+                try runOffscreen(controller: EPUBPreviewController(), open: { _ in }, stop: { $0.stop() }) { reader in
+                    try await EPUBThumbnailCaptureProbe.run(reader, file: input, capture: arguments[2] == "--capture")
+                }
+            }
+            if arguments.count == 4, arguments[0] == "--epub-sidebar-performance",
+               ["--baseline", "--browse", "--resize"].contains(arguments[3]) {
+                let input = URL(fileURLWithPath: arguments[1])
+                let replacement = URL(fileURLWithPath: arguments[2])
+                try runOffscreen(controller: EPUBPreviewController(), open: { _ in }, stop: { $0.stop() },
+                                 timeoutSeconds: 45) { reader in
+                    try await EPUBThumbnailCaptureProbe.sidebar(reader, file: input, replacement: replacement, mode: arguments[3])
+                }
+            }
             if arguments.count == 2, arguments[0] == "--djvu-batch-performance" {
                 let input = URL(fileURLWithPath: arguments[1])
                 try runOffscreen(controller: DjVuPreviewController(), open: { _ in }, stop: { $0.stop() },
