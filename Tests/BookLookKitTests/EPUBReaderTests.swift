@@ -43,6 +43,48 @@ final class EPUBReaderTests: XCTestCase {
         XCTAssertEqual(try document.nodes(forXPath: "//*[local-name()='a']/@href").first?.stringValue, "#start")
     }
 
+    func testSanitizerPreservesUnicodeInUTF8XHTMLWithoutAnEncodingDeclaration() throws {
+        let text = "“Hello,” she said. It’s a café — 日本語."
+        for meta in ["", #"<meta charset="utf-8"/>"#] {
+            let chapter = #"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Fixture</title>\#(meta)</head><body><p>\#(text) &lsquo;quote&rsquo;</p></body></html>"#
+            let html = String(decoding: try EPUBChapter.html(Data(chapter.utf8)), as: UTF8.self)
+            XCTAssertTrue(html.contains("\(text) ‘quote’"), html)
+        }
+    }
+
+    func testSanitizerPreservesExplicitLegacyEncodingEvenForBytesValidAsUTF8() throws {
+        let chapter = #"<?xml version="1.0" encoding="ISO-8859-1"?><html><head><title>Fixture</title></head><body><p>Ã©</p></body></html>"#
+        let data = try XCTUnwrap(chapter.data(using: .isoLatin1))
+        XCTAssertNotNil(String(data: data, encoding: .utf8))
+        let html = String(decoding: try EPUBChapter.html(data), as: UTF8.self)
+        XCTAssertTrue(html.contains("<p>Ã©</p>"), html)
+    }
+
+    @MainActor
+    func testReaderDisplaysAndSelectsQuotesInUTF8ChapterWithoutAnEncodingDeclaration() async throws {
+        try await withReader { reader, workspace in
+            let book = try makeBook(in: workspace, title: "Unicode dialogue", sections: 1)
+            let text = "“Hello,” she said. It’s a café — 日本語."
+            let chapter = #"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Fixture</title></head><body><p id="dialogue">\#(text)</p></body></html>"#
+            try Data(chapter.utf8).write(to: book.appendingPathComponent("OPS/Text/0.xhtml"))
+            reader.open(book)
+            _ = try await reader.snapshot(page: 1)
+            let browser = try XCTUnwrap(descendant(of: reader.view, matching: { $0 as? WKWebView }))
+            let selected = try await browser.evaluateJavaScript("""
+                (() => {
+                  const chapter = document.querySelector('iframe').contentWindow;
+                  const range = chapter.document.createRange();
+                  range.selectNodeContents(chapter.document.getElementById('dialogue'));
+                  const selection = chapter.getSelection();
+                  selection.removeAllRanges();
+                  selection.addRange(range);
+                  return selection.toString().trim();
+                })()
+                """) as? String
+            XCTAssertEqual(selected, text)
+        }
+    }
+
     @MainActor
     func testDirectoryBookSnapshotsReachLastSectionWithoutKeepingFirstMounted() async throws {
         try await withReader { reader, workspace in
@@ -533,12 +575,19 @@ final class EPUBReaderTests: XCTestCase {
     func testOversizedSpineEntryPreservesFarFragmentsAndRelativeResources() async throws {
         try await withReader { reader, workspace in
             let book = try makeBook(in: workspace, title: "Oversized Book", sections: 1)
+            // The streaming splitter emits UTF-8 even for a spine item declared as HTML.
+            let opf = book.appendingPathComponent("OPS/book.opf")
+            let package = try String(contentsOf: opf, encoding: .utf8).replacingOccurrences(
+                of: #"href="Text/0.xhtml" media-type="application/xhtml+xml""#,
+                with: #"href="Text/0.xhtml" media-type="text/html""#)
+            try Data(package.utf8).write(to: opf)
             let chapter = """
                 <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Oversized</title>
                 <link rel="stylesheet" href="../Styles/main.css"/></head><body><section id="wrapper">
                 <h1 id="start">First heading</h1><p><a id="forward" href="#finish">Forward</a></p>
                 \(String(repeating: "<p>" + String(repeating: "A kite flew over the lake. ", count: 6) + "</p>\n", count: 26_000))
-                <h1 id="finish">Final heading</h1><img id="mark" src="../Images/mark.svg"/>
+                <h1 id="finish">Final heading</h1><p id="dialogue">“Hello,” she said. It’s a café — 日本語.</p>
+                <img id="mark" src="../Images/mark.svg"/>
                 <a id="back" href="0.xhtml#start">Back</a>
                 </section></body></html>
                 """
@@ -571,6 +620,7 @@ final class EPUBReaderTests: XCTestCase {
                     Array.from(document.querySelectorAll('iframe')).some(frame => {
                       const doc = frame.contentDocument, end = doc?.getElementById('finish');
                       return end && doc.getElementById('mark')?.naturalWidth === 12
+                        && doc.getElementById('dialogue')?.textContent.trim() === '“Hello,” she said. It’s a café — 日本語.'
                         && doc.defaultView.getComputedStyle(end).letterSpacing === '3px'
                         && frame.getBoundingClientRect().top + end.getBoundingClientRect().top < innerHeight;
                     })

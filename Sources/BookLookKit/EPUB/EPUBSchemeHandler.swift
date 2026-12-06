@@ -205,7 +205,7 @@ final class EPUBSchemeHandler: NSObject, WKURLSchemeHandler {
                                            isCancelled: { cancellation.isCancelled })
                 }
                 try checkEPUBCancellation { cancellation.isCancelled }
-                return try Self.prepare(data, type: type) { width, height in
+                return try Self.prepare(data, type: type, isStagedChapter: part != nil) { width, height in
                     guard let budget else { return }
                     // Allow for wide-color backing, not just the compressed bytes.
                     let bytes = UInt64(width * height * 8)
@@ -289,9 +289,12 @@ final class EPUBSchemeHandler: NSObject, WKURLSchemeHandler {
         }
     }
 
-    nonisolated private static func prepare(_ data: Data, type: String,
+    nonisolated private static func prepare(_ data: Data, type: String, isStagedChapter: Bool,
                                             admitRaster: (Int, Int) throws -> Void) throws -> (data: Data, type: String) {
-        if isMarkup(type) { return (try EPUBChapter.html(data), "text/html; charset=utf-8") }
+        if isMarkup(type) {
+            let html = try EPUBChapter.html(data, isXHTML: type == "application/xhtml+xml" || isStagedChapter)
+            return (html, "text/html; charset=utf-8")
+        }
         if !type.hasPrefix("image/") || type == "image/svg+xml" { return (data, type) }
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, options),

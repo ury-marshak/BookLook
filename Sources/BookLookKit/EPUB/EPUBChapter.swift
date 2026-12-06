@@ -5,8 +5,25 @@ import Foundation
 enum EPUBChapter {
     static let policy = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline' epub-res:; img-src epub-res: data:; font-src epub-res: data:; base-uri 'none'; form-action 'none'"
 
-    static func html(_ data: Data) throws -> Data {
-        let document = try XMLDocument(data: data, options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever])
+    static func html(_ data: Data, isXHTML: Bool = true) throws -> Data {
+        // XHTML defaults to UTF-8, but HTML tidy can guess a legacy encoding
+        // and silently drop punctuation. Mark valid UTF-8 before it tidies.
+        // Leave explicit XML declarations, existing BOMs, UTF-16, and ordinary
+        // HTML to the parser. A legacy byte sequence can also be valid UTF-8.
+        let utf8BOM: [UInt8] = [0xEF, 0xBB, 0xBF]
+        let hasXMLDeclaration = data.starts(with: "<?xml".utf8)
+            && data.dropFirst(5).first.map { [0x09, 0x0A, 0x0D, 0x20].contains($0) } == true
+        let input: Data
+        if isXHTML, !hasXMLDeclaration, !data.starts(with: utf8BOM), !data.contains(0),
+           String(data: data, encoding: .utf8) != nil {
+            var marked = Data(capacity: data.count + utf8BOM.count)
+            marked.append(contentsOf: utf8BOM)
+            marked.append(data)
+            input = marked
+        } else {
+            input = data
+        }
+        let document = try XMLDocument(data: input, options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever])
         guard let root = document.rootElement(), root.localName?.lowercased() == "html" else {
             throw CocoaError(.fileReadCorruptFile)
         }
