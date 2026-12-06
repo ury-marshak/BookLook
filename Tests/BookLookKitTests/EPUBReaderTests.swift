@@ -958,15 +958,33 @@ final class EPUBReaderTests: XCTestCase {
             }
             let original = try await bounds(in: browser)
             let font = "getComputedStyle(document.querySelector('iframe[title=\"Book section 19\"]').contentDocument.documentElement).fontSize"
+            let column = #"getComputedStyle(document.querySelector('iframe[title="Book section 19"]').contentDocument.body).maxInlineSize"#
+            let initialFont = try await browser.evaluateJavaScript(font) as? String
+            let initialColumn = try await browser.evaluateJavaScript(column) as? String
+            XCTAssertEqual(initialFont, "20px")
+            XCTAssertEqual(initialColumn, "784px")
+            let separateThemeRules = try await browser.evaluateJavaScript("""
+                (() => {
+                  const doc = document.querySelector('iframe[title="Book section 19"]').contentDocument;
+                  return Array.from(doc.querySelectorAll('style')).some(style => {
+                    const rules = Array.from(style.sheet?.cssRules ?? []);
+                    return rules.some(rule => rule.selectorText === ':root' && rule.style.fontSize === '20px')
+                        && rules.some(rule => rule.selectorText === 'body' && rule.style.maxInlineSize);
+                  });
+                })()
+                """) as? Bool
+            XCTAssertEqual(separateThemeRules, true, "The root and chapter layout must parse as separate CSS rules")
             try press(24, "=", .command)
             try await eventually("Command-Plus changes size without losing the middle section") {
                 let size = try await browser.evaluateJavaScript(font) as? String
                 let state = try await self.bounds(in: browser)
-                return size != "16px" && state.anchor.index == 18 && state.pages != original.pages
+                return size != "20px" && state.anchor.index == 18 && state.pages != original.pages
             }
             try press(29, "0", .command)
             try await eventually("Command-Zero restores the default font size") {
-                try await browser.evaluateJavaScript(font) as? String == "16px"
+                let size = try await browser.evaluateJavaScript(font) as? String
+                let width = try await browser.evaluateJavaScript(column) as? String
+                return size == "20px" && width == "784px"
             }
             reader.view.appearance = NSAppearance(named: .darkAqua)
             try await eventually("the middle section follows dark appearance") {
@@ -993,9 +1011,25 @@ final class EPUBReaderTests: XCTestCase {
         let workspace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: workspace) }
         let book = try makeBook(in: workspace, title: "Resizable Book", sections: 40)
+        let opf = book.appendingPathComponent("OPS/book.opf")
+        let manifest = try String(contentsOf: opf, encoding: .utf8).replacingOccurrences(
+            of: "</manifest>", with: #"<item id="cover" href="cover.svg" properties="cover-image" media-type="image/svg+xml"/></manifest>"#)
+        try Data(manifest.utf8).write(to: opf)
+        try Data(#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900"/>"#.utf8)
+            .write(to: book.appendingPathComponent("OPS/cover.svg"))
 
         _ = NSApplication.shared
         let adapter = PreviewViewController()
+        #if DEBUG
+        let frame = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let display = try XCTUnwrap(QuickLookDisplayGeometry(frame: frame, visibleFrame: frame))
+        adapter.testDisplayCandidates = { (display, nil, nil) }
+        adapter.makePreview = { _ in
+            let reader = EPUBPreviewController()
+            reader.testInspectCover = { _, _, _ in CGSize(width: 1600, height: 900) }
+            return .epub(reader)
+        }
+        #endif
         let host = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 560))
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -1023,14 +1057,21 @@ final class EPUBReaderTests: XCTestCase {
             window.close()
         }
 
-        let preference = NSSize(width: 685, height: 720)
-        XCTAssertEqual(adapter.preferredContentSize, preference)
-        _ = try await reader.snapshot(page: 1)
+        let preference = adapter.preferredContentSize
+        #if DEBUG
+        XCTAssertEqual(preference, EPUBPreviewController.quickLookContentSize(cover: CGSize(width: 1600, height: 900), display: display))
+        #endif
+        _ = try await reader.snapshotPageCount()
         let webView = try XCTUnwrap(descendant(of: adapter.view, matching: { $0 as? WKWebView }))
         let sidebar = try XCTUnwrap(descendant(of: reader.view, matching: { $0 as? EPUBSidebar }))
         XCTAssertFalse(sidebar.isHidden)
-        XCTAssertEqual(preference.width - sidebar.bounds.width, 480, accuracy: 1)
-        XCTAssertLessThan(preference.width - sidebar.bounds.width, preference.height)
+        #if DEBUG
+        XCTAssertGreaterThan(preference.width - sidebar.bounds.width, preference.height)
+        #endif
+        try await eventually("preview begins on the first spine item, not the cover asset") {
+            let position = try await self.bounds(in: webView)
+            return position.scrollY == 0 && position.anchor.index == 0 && position.mounted.contains(0)
+        }
         _ = try await webView.evaluateJavaScript("reader.jump(16, 0.35)")
         try await eventually("a middle section is mounted") {
             let position = try await self.bounds(in: webView)

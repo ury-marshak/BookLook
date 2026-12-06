@@ -11,11 +11,30 @@ public final class EPUBPreviewController: NSViewController {
         NSSize(width: 480 + sidebarWidth, height: 720)
     }
 
+    static func quickLookContentSize(cover: CGSize?, display: QuickLookDisplayGeometry? = nil) -> NSSize {
+        // Beyond the chapter’s maximum width, a wider window just adds whitespace.
+        let limit = display.map {
+            CGSize(width: min($0.contentLimit.width, sidebarWidth + EPUBReaderShell.initialChapterWidth),
+                   height: $0.contentLimit.height)
+        } ?? CGSize(width: 1000, height: 720)
+        // Match the initial chapter theme: 16pt vertically and max(18pt, 4vw) per side.
+        let fit = QuickLookArtworkFit(sidebar: sidebarWidth, verticalChrome: 32,
+                                     minimumHorizontalPadding: 36, horizontalPaddingFraction: 0.08)
+        if let cover, let size = fit.contentSize(artwork: cover, limit: limit),
+           size.width - sidebarWidth >= 360, size.height >= 360 { return size }
+        guard display != nil else { return preferredQuickLookContentSize }
+        // Without a usable cover, the default 2:3 ratio describes the whole reading pane.
+        let pane = QuickLookArtworkFit(sidebar: sidebarWidth, verticalChrome: 0,
+                                      minimumHorizontalPadding: 0, horizontalPaddingFraction: 0)
+        return pane.contentSize(artwork: CGSize(width: 2, height: 3), limit: limit) ?? .zero
+    }
+
     private let status = NSTextField(wrappingLabelWithString: "")
     private let sidebar = EPUBSidebar()
     private let content = NSView()
     private var sidebarMode: EPUBSidebarModeControl { sidebar.modeControl }
     private var cancellation: EPUBCancellation?
+    private var initialCoverSize: EPUBInitialCoverSize?
     private var browser: EPUBReaderWebView?
     private var handler: EPUBSchemeHandler?
     var makeWindowCache: () -> EPUBWindowCache = { EPUBWindowCache() }
@@ -47,6 +66,8 @@ public final class EPUBPreviewController: NSViewController {
     var testThumbnailsEnabled = true
     var thumbnailEvent: ((String, Int) -> Void)?
     var thumbnailTestRender: ((Int, EPUBThumbnailTarget) async throws -> NSImage)?
+    var testInspectCover: EPUBInitialCoverSize.Inspect?
+    var testDidDeliverCover: (@MainActor () -> Void)?
     #endif
     private var dark: Bool { view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua }
 
@@ -87,8 +108,26 @@ public final class EPUBPreviewController: NSViewController {
     /// Install a loading view synchronously; all package I/O runs off the main actor.
     /// The offscreen harness omits navigation chrome; interactive hosts keep it visible.
     public func open(_ url: URL, showsSidebar: Bool = true) {
+        open(url, showsSidebar: showsSidebar, initialSizing: nil)
+    }
+
+    /// Start the reader immediately and wait only for the initial Quick Look size choice.
+    public func openForQuickLook(_ url: URL, until deadline: ContinuousClock.Instant,
+                                 display: QuickLookDisplayGeometry? = nil) async -> NSSize {
+        let sizing = EPUBInitialCoverSize(deadline: deadline)
+        #if DEBUG
+        sizing.didDeliverInspection = testDidDeliverCover
+        #endif
+        open(url, showsSidebar: true, initialSizing: sizing)
+        let dimensions = await sizing.wait()
+        if initialCoverSize === sizing { initialCoverSize = nil }
+        return Self.quickLookContentSize(cover: dimensions, display: display)
+    }
+
+    private func open(_ url: URL, showsSidebar: Bool, initialSizing: EPUBInitialCoverSize?) {
         _ = view
         stop()
+        initialCoverSize = initialSizing
         sidebar.setThumbnailMode(showsSidebar)
         sidebarMode.selectedSegment = showsSidebar ? 1 : 0
         sidebar.isHidden = !showsSidebar
@@ -105,23 +144,37 @@ public final class EPUBPreviewController: NSViewController {
             guard let self, self.cancellation === token else { return }
             self.showFailure("Timed out opening this EPUB. Check that the book can be opened in another reader.")
         }
+        let inspectCover: EPUBInitialCoverSize.Inspect
+        #if DEBUG
+        inspectCover = testInspectCover ?? { EPUBInitialCoverSize.readCover($0, from: $1, isCancelled: $2) }
+        #else
+        inspectCover = { EPUBInitialCoverSize.readCover($0, from: $1, isCancelled: $2) }
+        #endif
         Task.detached(priority: .userInitiated) { [weak self] in
-            let result = Result {
-                let package = try EPUBPackage.open(url, isCancelled: { token.isCancelled })
-                let plan = try EPUBRenderPlan(package: package, isCancelled: { token.isCancelled })
-                return (package, plan)
+            let opened = Result { try EPUBPackage.open(url, isCancelled: { token.isCancelled }) }
+            if case .failure = opened { await initialSizing?.finish(nil) }
+            let result = opened.flatMap { package in
+                initialSizing?.inspect(package.cover, from: package.source, using: inspectCover)
+                return Result { (package, try EPUBRenderPlan(package: package, isCancelled: { token.isCancelled })) }
             }
             await MainActor.run { [weak self] in
                 guard let self, self.cancellation === token, !token.isCancelled else { return }
                 switch result {
                 case .success(let (package, plan)): self.load(package, plan: plan, token: token)
-                case .failure(let error): self.showFailure("Cannot open this EPUB: \(error.localizedDescription)")
+                case .failure(let error):
+                    self.showFailure("Cannot open this EPUB: \(error.localizedDescription)")
                 }
             }
         }
     }
 
     public func stop() {
+        initialCoverSize?.finish(nil)
+        initialCoverSize = nil
+        stopReading()
+    }
+
+    private func stopReading() {
         cancellation?.cancel()
         cancellation = nil
         startupDeadline?.cancel()
@@ -215,7 +268,7 @@ public final class EPUBPreviewController: NSViewController {
     }
 
     private func showFailure(_ message: String) {
-        stop()
+        stopReading()
         failure = EPUBPreviewFailure(message: message)
         status.stringValue = message
         status.isHidden = false

@@ -7,18 +7,24 @@ public final class DjVuPreviewController: NSViewController {
     private static let sidebarSpacing: CGFloat = 1
     private static let footerHeight: CGFloat = 26
 
-    static func quickLookContentSize(firstPage info: DjVuDecoderClient.PageInfo) -> NSSize? {
+    static func quickLookContentSize(firstPage info: DjVuDecoderClient.PageInfo,
+                                     display: QuickLookDisplayGeometry? = nil) -> NSSize? {
         guard info.width > 0, info.height > 0, (0...3).contains(info.rotation) else { return nil }
         // PageInfo is already in displayed orientation. Use points, not scan DPI.
-        let width = CGFloat(info.width), height = CGFloat(info.height)
-        let pageWidth = (720 * (width / max(width, height))).rounded(.down)
-        // This reader fits to width. Raising a too-small width would crop a very
-        // tall scan; let the host choose its default rather than promise a fit.
-        guard pageWidth >= 240 else { return nil }
-        let pageHeight = max(240, (pageWidth * (height / width)).rounded(.up))
+        let page = CGSize(width: info.width, height: info.height)
         let padding = 2 * DjVuPageLayout.margin
-        return NSSize(width: pageWidth + padding + sidebarWidth + sidebarSpacing,
-                      height: pageHeight + padding + footerHeight)
+        let side = sidebarWidth + sidebarSpacing
+        let vertical = padding + footerHeight
+        let limit = display?.contentLimit ?? CGSize(width: 720 + padding + side, height: 720 + vertical)
+        let fit = QuickLookArtworkFit(sidebar: side, verticalChrome: vertical,
+                                     minimumHorizontalPadding: padding, horizontalPaddingFraction: 0)
+        guard var size = fit.contentSize(artwork: page, limit: limit, integralArtwork: display == nil),
+              size.width - side - padding >= 240 else { return nil }
+        // Width-fit must not crop very tall scans. For very wide scans a little blank
+        // space below the page keeps the reader useful, without exceeding the budget.
+        size.height = max(240 + vertical, size.height)
+        if display != nil { size.height = min(limit.height, size.height) }
+        return size
     }
 
     private let scroll = NSScrollView()
@@ -38,7 +44,8 @@ public final class DjVuPreviewController: NSViewController {
     private var generation = UUID()
     private var snapshotOnly = false
     private var openError: Error?
-    private var initialSizeReply: (deadline: ContinuousClock.Instant, continuation: CheckedContinuation<NSSize?, Never>)?
+    private var initialSizeReply: (deadline: ContinuousClock.Instant,
+                                   continuation: CheckedContinuation<DjVuDecoderClient.PageInfo?, Never>)?
     private var initialSizeTimer: Task<Void, Never>?
     #if DEBUG
     var testOpenCount: Int?
@@ -186,11 +193,12 @@ public final class DjVuPreviewController: NSViewController {
 
     /// Use the first layout measurement for the initial Quick Look hint, even
     /// if the remote host has not supplied viewport bounds yet.
-    public func openForQuickLook(_ url: URL, until deadline: ContinuousClock.Instant) async -> NSSize? {
+    public func openForQuickLook(_ url: URL, until deadline: ContinuousClock.Instant,
+                                 display: QuickLookDisplayGeometry? = nil) async -> NSSize? {
         guard !Task.isCancelled else { return nil }
         open(url)
         let generation = self.generation
-        return await withTaskCancellationHandler {
+        let info: DjVuDecoderClient.PageInfo? = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 guard !Task.isCancelled, .now < deadline else {
                     continuation.resume(returning: nil)
@@ -209,6 +217,7 @@ public final class DjVuPreviewController: NSViewController {
                 self.finishInitialSize()
             }
         }
+        return info.flatMap { Self.quickLookContentSize(firstPage: $0, display: display) }
     }
 
     private func finishInitialSize(_ info: DjVuDecoderClient.PageInfo? = nil) {
@@ -216,8 +225,7 @@ public final class DjVuPreviewController: NSViewController {
         initialSizeReply = nil
         initialSizeTimer?.cancel()
         initialSizeTimer = nil
-        let hint = ContinuousClock.now < reply.deadline ? info.flatMap(Self.quickLookContentSize(firstPage:)) : nil
-        reply.continuation.resume(returning: hint)
+        reply.continuation.resume(returning: .now < reply.deadline ? info : nil)
     }
 
     public func snapshotPageCount() async throws -> Int {

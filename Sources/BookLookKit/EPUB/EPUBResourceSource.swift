@@ -6,6 +6,7 @@ protocol EPUBResourceSource: Sendable {
     /// Paths are decoded package-relative names, not URL strings.
     func byteCount(for path: String) throws -> UInt64
     func stream(_ path: String, maxBytes: Int, isCancelled: () -> Bool, consume: (Data) throws -> Void) throws
+    func readIsolated(_ path: String, maxBytes: Int, isCancelled: () -> Bool) throws -> Data
 }
 
 extension EPUBResourceSource {
@@ -13,6 +14,11 @@ extension EPUBResourceSource {
         var result = Data()
         try stream(path, maxBytes: maxBytes, isCancelled: isCancelled) { result.append($0) }
         return result
+    }
+
+    // Directory entries already have a fresh descriptor on every read.
+    func readIsolated(_ path: String, maxBytes: Int, isCancelled: () -> Bool) throws -> Data {
+        try read(path, maxBytes: maxBytes, isCancelled: isCancelled)
     }
 }
 
@@ -188,10 +194,19 @@ private final class EPUBZIPSource: EPUBResourceSource, @unchecked Sendable {
     private let lock = NSLock()
     private let files: [String: Entry]
     private let symlinks: Set<String>
+    private let url: URL
+    private let identity: FileIdentity
 
     init(_ url: URL, isCancelled: () -> Bool) throws {
-        do { archive = try Archive(url: url, accessMode: .read) }
-        catch { throw EPUBError.unreadablePackage }
+        self.url = url
+        // Bind the index to a validated regular-file descriptor; never retry
+        // a failed validation by reopening the unverified path in ZIPFoundation.
+        let (boundArchive, boundIdentity) = try Self.withArchive(url, isCancelled: isCancelled) { archive, fd, identity in
+            guard FileIdentity(fd) == identity else { throw EPUBError.unreadablePackage }
+            return (archive, identity)
+        }
+        archive = boundArchive
+        identity = boundIdentity
         var files: [String: Entry] = [:]
         var symlinks: Set<String> = []
         for entry in archive {
@@ -229,10 +244,88 @@ private final class EPUBZIPSource: EPUBResourceSource, @unchecked Sendable {
     func stream(_ path: String, maxBytes: Int, isCancelled: () -> Bool, consume: (Data) throws -> Void) throws {
         try checkEPUBCancellation(isCancelled)
         let entry = try entry(for: path)
-        guard maxBytes >= 0, entry.uncompressedSize <= UInt64(maxBytes) else { throw EPUBError.oversizedResource(path) }
-        if !entry.isCompressed, entry.compressedSize != entry.uncompressedSize { throw EPUBError.unreadableResource(path) }
+        try Self.validate(entry, path: path, maxBytes: maxBytes)
         lock.lock()
         defer { lock.unlock() }
+        try Self.extract(entry, path: path, from: archive, maxBytes: maxBytes, isCancelled: isCancelled, consume: consume)
+    }
+
+    func readIsolated(_ path: String, maxBytes: Int, isCancelled: () -> Bool) throws -> Data {
+        try checkEPUBCancellation(isCancelled)
+        let entry = try entry(for: path)
+        try Self.validate(entry, path: path, maxBytes: maxBytes)
+        // Bound input even if a malformed entry claims it expands to very little.
+        guard entry.compressedSize <= UInt64(maxBytes) + 65_536 else {
+            throw EPUBError.oversizedResource(path)
+        }
+        return try Self.withArchive(url, matching: identity, isCancelled: isCancelled) { archive, fd, _ in
+            var data = Data()
+            try Self.extract(entry, path: path, from: archive, maxBytes: maxBytes, isCancelled: isCancelled) { data.append($0) }
+            guard FileIdentity(fd) == identity else { throw EPUBError.unreadableResource(path) }
+            return data
+        }
+    }
+
+    private struct FileIdentity: Equatable {
+        let device: dev_t, inode: ino_t, size: off_t
+        let modifiedSeconds: Int, modifiedNanos: Int, changedSeconds: Int, changedNanos: Int
+
+        init?(_ fd: Int32) {
+            var info = stat()
+            guard fd >= 0, fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+            (device, inode, size) = (info.st_dev, info.st_ino, info.st_size)
+            (modifiedSeconds, modifiedNanos) = (info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec)
+            (changedSeconds, changedNanos) = (info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec)
+        }
+    }
+
+    private static func withArchive<T>(_ url: URL, matching expected: FileIdentity? = nil,
+                                       isCancelled: () -> Bool,
+                                       _ body: (Archive, Int32, FileIdentity) throws -> T) throws -> T {
+        try checkEPUBCancellation(isCancelled)
+        let fd = url.withUnsafeFileSystemRepresentation { path in
+            path.map { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) } ?? -1
+        }
+        guard fd >= 0 else { throw EPUBError.unreadablePackage }
+        defer { Darwin.close(fd) }
+        guard let identity = FileIdentity(fd), expected == nil || expected == identity else {
+            throw EPUBError.unreadablePackage
+        }
+        if expected != nil {
+            // ZIPFoundation tolerates trailing data by scanning beyond the normal
+            // ZIP comment window. Never start that extra scan for a size hint.
+            guard hasFooterInZIPCommentWindow(fd, size: identity.size), FileIdentity(fd) == identity else {
+                throw EPUBError.unreadablePackage
+            }
+        }
+        try checkEPUBCancellation(isCancelled)
+        // Only reads the ZIP footer; no second entry enumeration. Each original
+        // open (one per Archive) gives an independent seek position.
+        guard let archive = try? Archive(url: URL(fileURLWithPath: "/dev/fd/\(fd)"), accessMode: .read) else {
+            throw EPUBError.unreadablePackage
+        }
+        return try body(archive, fd, identity)
+    }
+
+    private static func hasFooterInZIPCommentWindow(_ fd: Int32, size: off_t) -> Bool {
+        let footerSize = 22
+        let tailSize = Int(min(size, off_t(footerSize + Int(UInt16.max))))
+        guard tailSize >= footerSize else { return false }
+        var tail = Data(count: tailSize)
+        let count = tail.withUnsafeMutableBytes { pread(fd, $0.baseAddress, $0.count, size - off_t(tailSize)) }
+        guard count == tailSize else { return false }
+        // Keep 22 bytes for the minimum footer, including its signature.
+        let searchEnd = tailSize - footerSize + 4
+        return tail.range(of: Data([0x50, 0x4b, 0x05, 0x06]), in: 0..<searchEnd) != nil
+    }
+
+    private static func validate(_ entry: Entry, path: String, maxBytes: Int) throws {
+        guard maxBytes >= 0, entry.uncompressedSize <= UInt64(maxBytes) else { throw EPUBError.oversizedResource(path) }
+        if !entry.isCompressed, entry.compressedSize != entry.uncompressedSize { throw EPUBError.unreadableResource(path) }
+    }
+
+    private static func extract(_ entry: Entry, path: String, from archive: Archive, maxBytes: Int,
+                                isCancelled: () -> Bool, consume: (Data) throws -> Void) throws {
         try checkEPUBCancellation(isCancelled)
         var total = 0
         var consumerError: Error?

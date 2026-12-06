@@ -7,12 +7,17 @@ final class BookPreviewTests: XCTestCase {
     func testQuickLookReplacesAndDetachesReadersAcrossFormats() async throws {
         _ = NSApplication.shared
         let adapter = PreviewViewController()
+        #if DEBUG
+        adapter.testDisplayCandidates = { (nil, nil, nil) }
+        #endif
         adapter.view.frame.size = NSSize(width: 640, height: 480)
         let temp = FileManager.default.temporaryDirectory
         let epub = temp.appendingPathComponent("book.epub", isDirectory: true)
         try await adapter.preparePreviewOfFile(at: epub)
-        let epubPreference = NSSize(width: 685, height: 720)
-        XCTAssertEqual(adapter.preferredContentSize, epubPreference)
+        let epubPreference = adapter.preferredContentSize
+        #if DEBUG
+        XCTAssertEqual(epubPreference, NSSize(width: 685, height: 720))
+        #endif
         let first = try XCTUnwrap(adapter.children.first as? EPUBPreviewController)
         for suffix in ["djvu", "DJV"] {
             let scan = temp.appendingPathComponent("scan.\(suffix)")
@@ -42,6 +47,12 @@ final class BookPreviewTests: XCTestCase {
         let scan = try makeScanPlaceholder()
         defer { try? FileManager.default.removeItem(at: scan) }
         let adapter = PreviewViewController()
+        let frame = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        let display = try XCTUnwrap(QuickLookDisplayGeometry(frame: frame, visibleFrame: frame))
+        var captures = 0
+        let otherFrame = CGRect(x: 1024, y: 0, width: 1728, height: 1117)
+        let other = try XCTUnwrap(QuickLookDisplayGeometry(frame: otherFrame, visibleFrame: otherFrame))
+        adapter.testDisplayCandidates = { captures += 1; return (display, other, nil) }
         defer { adapter.viewDidDisappear() }
         let reader = DjVuPreviewController()
         let first = DjVuDecoderClient.PageInfo(width: 1800, height: 1200, dpi: 300, rotation: 1)
@@ -54,7 +65,8 @@ final class BookPreviewTests: XCTestCase {
         }
         adapter.makePreview = { _ in .djvu(reader) }
         try await adapter.preparePreviewOfFile(at: scan)
-        let hint = NSSize(width: 879, height: 538)
+        let hint = try XCTUnwrap(DjVuPreviewController.quickLookContentSize(firstPage: first, display: display))
+        XCTAssertGreaterThan(hint.width, 879)
         XCTAssertEqual(adapter.preferredContentSize, hint)
         XCTAssertEqual(requests, [0])
         XCTAssertEqual(reader.measuredPage(1)?.rotation, 1)
@@ -88,6 +100,7 @@ final class BookPreviewTests: XCTestCase {
         XCTAssertEqual(reader.currentPage, 2)
         XCTAssertEqual(adapter.preferredContentSize, hint)
         XCTAssertEqual(requests.filter { $0 == 0 }.count, 1)
+        XCTAssertEqual(captures, 1)
     }
 
     @MainActor
@@ -127,6 +140,9 @@ final class BookPreviewTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: scan) }
         let epub = scan.deletingPathExtension().appendingPathExtension("epub")
         let adapter = PreviewViewController()
+        let frame = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let display = try XCTUnwrap(QuickLookDisplayGeometry(frame: frame, visibleFrame: frame))
+        adapter.testDisplayCandidates = { (nil, display, nil) }
         let original = DjVuPreviewController()
         original.testOpenCount = 1
         var held: ((Result<DjVuDecoderClient.PageInfo, Error>) -> Void)?
@@ -138,7 +154,8 @@ final class BookPreviewTests: XCTestCase {
         try XCTUnwrap(held)(.success(.init(width: 900, height: 600, dpi: 300, rotation: 0)))
         try await old.value
         XCTAssertTrue(adapter.children.first is EPUBPreviewController)
-        XCTAssertEqual(adapter.preferredContentSize, NSSize(width: 685, height: 720))
+        XCTAssertEqual(adapter.preferredContentSize, EPUBPreviewController.quickLookContentSize(cover: nil, display: display))
+        XCTAssertGreaterThan(adapter.preferredContentSize.height, 720)
         XCTAssertNil(original.measuredPage(1))
 
         held = nil
@@ -150,6 +167,29 @@ final class BookPreviewTests: XCTestCase {
         try await second.value
         XCTAssertTrue(adapter.children.isEmpty)
         XCTAssertEqual(adapter.preferredContentSize, .zero)
+    }
+
+    @MainActor
+    func testCancellingDjVuPreparationDetachesReaderAndDiscardsMetadata() async throws {
+        let scan = try makeScanPlaceholder()
+        defer { try? FileManager.default.removeItem(at: scan) }
+        let adapter = PreviewViewController()
+        let reader = DjVuPreviewController()
+        reader.testOpenCount = 1
+        var held: ((Result<DjVuDecoderClient.PageInfo, Error>) -> Void)?
+        reader.testMeasurePage = { _, reply in held = reply }
+        adapter.makePreview = { _ in .djvu(reader) }
+        let pending = Task { try await adapter.preparePreviewOfFile(at: scan) }
+        try await waitUntil { held != nil }
+        pending.cancel()
+        do {
+            try await pending.value
+            XCTFail("Cancelled preparation should throw")
+        } catch is CancellationError {}
+        try XCTUnwrap(held)(.success(.init(width: 900, height: 600, dpi: 300, rotation: 0)))
+        XCTAssertTrue(adapter.children.isEmpty)
+        XCTAssertEqual(adapter.preferredContentSize, .zero)
+        XCTAssertNil(reader.measuredPage(1))
     }
 
     private func makeScanPlaceholder() throws -> URL {

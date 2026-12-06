@@ -3,10 +3,15 @@ import BookLookKit
 import QuickLookUI
 
 final class PreviewViewController: NSViewController, QLPreviewingController {
+    typealias DisplayCandidates = (window: QuickLookDisplayGeometry?, main: QuickLookDisplayGeometry?,
+                                   primary: QuickLookDisplayGeometry?)
+    static let initialSizingBudget: Duration = .milliseconds(250)
+
     private var preview: BookPreview?
     private var preparation = UUID()
     #if DEBUG
     var makePreview: (URL) -> BookPreview = { BookPreview(url: $0) }
+    var testDisplayCandidates: (() -> DisplayCandidates)?
     #endif
 
     override func loadView() {
@@ -32,7 +37,8 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
 
     func preparePreviewOfFile(at url: URL) async throws {
         try Task.checkCancellation()
-        let deadline = ContinuousClock.now + .milliseconds(250)
+        let deadline = ContinuousClock.now + Self.initialSizingBudget
+        let display = displayGeometry()
         let preparation = UUID()
         self.preparation = preparation
         detachPreview()
@@ -53,17 +59,40 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
             content.topAnchor.constraint(equalTo: view.topAnchor),
             content.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
-        // Request an initial content size only; Quick Look owns the live viewport.
+        // Clear the previous file’s hint while this file’s metadata is pending.
+        // The final size is only a preference; Quick Look owns the live viewport.
+        setInitialSize(.zero)
+        let hint: NSSize?
         switch preview {
         case .epub(let reader):
-            setInitialSize(EPUBPreviewController.preferredQuickLookContentSize)
-            reader.open(url)
+            hint = await reader.openForQuickLook(url, until: deadline, display: display)
         case .djvu(let reader):
-            setInitialSize(.zero) // Do not expose the previous file’s hint while awaiting metadata.
-            let hint = await reader.openForQuickLook(url, until: deadline)
-            guard self.preparation == preparation, !Task.isCancelled, .now < deadline else { return }
-            if let hint { setInitialSize(hint) }
+            let size = await reader.openForQuickLook(url, until: deadline, display: display)
+            hint = .now < deadline ? size : nil
         }
+        if Task.isCancelled {
+            if self.preparation == preparation { detachPreview() }
+            throw CancellationError()
+        }
+        guard self.preparation == preparation, let hint else { return }
+        setInitialSize(hint)
+    }
+
+    private func displayGeometry() -> QuickLookDisplayGeometry? {
+        let screens: DisplayCandidates
+        #if DEBUG
+        screens = testDisplayCandidates?() ?? currentScreens()
+        #else
+        screens = currentScreens()
+        #endif
+        return QuickLookDisplayGeometry.preferred(window: screens.window, main: screens.main, primary: screens.primary)
+    }
+
+    private func currentScreens() -> DisplayCandidates {
+        func geometry(_ screen: NSScreen?) -> QuickLookDisplayGeometry? {
+            screen.flatMap { QuickLookDisplayGeometry(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        }
+        return (geometry(view.window?.screen), geometry(NSScreen.main), geometry(NSScreen.screens.first))
     }
 
     private func setInitialSize(_ size: NSSize) {
